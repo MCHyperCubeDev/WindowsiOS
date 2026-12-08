@@ -8,6 +8,7 @@
 #include "machine.h"
 #include "dispatch.h"
 #include "mmu.h"
+#include "translate.h"
 
 /* Only EL0 and EL1 exist for the guest; HengeVM plays EL2 (PSCI over HVC, as
    QEMU's vmapple machine sets up) and there is no EL3. */
@@ -32,22 +33,31 @@ static void set_extra(HvCpu *cpu, uint64_t extra) {
     cpu->pstate_extra = extra;
 }
 
-void hv_pstate_set(HvCpu *cpu, uint64_t spsr) {
+static uint32_t return_el(uint64_t spsr) {
     uint32_t m = spsr & 0x1f;
     uint32_t el = (m >> 2) & 3;
     if ((m & 0x10) || el > 1) el = 1; /* AArch32 and EL2/EL3 do not exist: an illegal return, kept at EL1 */
+    return el;
+}
+
+void hv_pstate_set(HvCpu *cpu, uint64_t spsr) {
     cpu->nzcv = spsr & 0xf0000000;
     cpu->daif = spsr & HV_PSTATE_DAIF;
     set_extra(cpu, spsr & PSTATE_EXTRA_MASK);
-    hv_sp_switch(cpu, el, m & 1);
+    hv_sp_switch(cpu, return_el(spsr), spsr & 1);
 }
 
 void hv_take_exception(HvCpu *cpu, int type, uint32_t esr, uint64_t far, int set_far, uint64_t ret) {
-    if (type == HV_EXC_SYNC) cpu->m->stats.exceptions++;
-    else cpu->m->stats.interrupts++;
+    HvStats *st = hv_run_stats(cpu);
+    if (type == HV_EXC_SYNC) {
+        uint64_t count = __atomic_load_n(&st->exceptions, __ATOMIC_RELAXED);
+        __atomic_store_n(&st->exceptions, count + 1, __ATOMIC_RELAXED);
+    } else {
+        uint64_t count = __atomic_load_n(&st->interrupts, __ATOMIC_RELAXED);
+        __atomic_store_n(&st->interrupts, count + 1, __ATOMIC_RELAXED);
+    }
     uint64_t spsr = hv_pstate_get(cpu);
     {
-        HvStats *st = &cpu->m->stats;
         uint32_t k = st->nelchg++ & 15;
         st->elchg[k].from = ret, st->elchg[k].spsr = spsr, st->elchg[k].kind = (uint32_t)type, st->elchg[k].el = cpu->el;
         st->elchg[k].to = esr;
@@ -55,6 +65,18 @@ void hv_take_exception(HvCpu *cpu, int type, uint32_t esr, uint64_t far, int set
     if (cpu->m->trace || cpu->m->log >= 2)
         fprintf(stderr, "exception type %d esr %08x far %llx from pc %llx el%u\n", type, esr, (unsigned long long)far,
                 (unsigned long long)ret, cpu->el);
+    if (type == HV_EXC_SYNC && cpu->m->log >= 2) {
+        uint64_t pa;
+        uint32_t instruction = 0;
+        if (!hv_mmu_access(cpu, ret, HV_ACC_EXEC, cpu->el, &pa))
+            hv_phys_read(cpu->m, pa, &instruction, sizeof instruction);
+        fprintf(stderr, "  instruction %08x sp %llx sctlr %llx ttbr0 %llx tcr %llx\n", instruction,
+            (unsigned long long)cpu->sp, (unsigned long long)cpu->sctlr_el1,
+            (unsigned long long)cpu->ttbr0_el1, (unsigned long long)cpu->tcr_el1);
+        for (int index = 0; index < 31; index++)
+            fprintf(stderr, " x%d=%llx%s", index, (unsigned long long)cpu->x[index], index % 4 == 3 ? "\n" : "");
+        fprintf(stderr, "\n");
+    }
     uint64_t offset = cpu->el == 0 ? 0x400 : cpu->spsel ? 0x200 : 0x000;
     cpu->spsr_el1 = spsr;
     cpu->elr_el1 = ret;
@@ -112,7 +134,7 @@ void hv_raise_abort(HvCpu *cpu, int insn, uint64_t va, uint32_t fsc, int wnr, in
 
 void hv_eret(HvCpu *cpu) {
     if (cpu->m) {
-        HvStats *st = &cpu->m->stats;
+        HvStats *st = hv_run_stats(cpu);
         uint32_t k = st->nelchg++ & 15;
         st->elchg[k].from = cpu->pc, st->elchg[k].to = cpu->elr_el1, st->elchg[k].spsr = cpu->spsr_el1;
         st->elchg[k].kind = 9, st->elchg[k].el = cpu->el;
@@ -121,6 +143,115 @@ void hv_eret(HvCpu *cpu) {
     hv_pstate_set(cpu, cpu->spsr_el1);
     cpu->excl_addr = ~0ull;
 }
+
+static void *resume_refused(HvCpu *cpu, unsigned reason, int saved) {
+    /* A light miss retries the full helper, which records the refusal once. */
+    if (!saved) return NULL;
+    if (cpu->m->stats_interval && reason < 5) cpu->m->stats.fr_fail[reason]++;
+    if (cpu->pc_state) {
+        uint64_t *counter = &cpu->pc_state->perf.resume_fail[reason];
+        __atomic_store_n(counter, __atomic_load_n(counter, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
+/* Shared by the full helper and its preflight with SIMD still live. Only the
+   saved path may initialize libc settings or resolve/reset an IJC filter. */
+static void *resume_target(HvCpu *cpu, uint64_t va, uint32_t flags, uint64_t daif, int saved) {
+    static int off = -1; /* HV_NO_FAST_RESUME */
+    int disabled = __atomic_load_n(&off, __ATOMIC_RELAXED);
+    if (disabled < 0) {
+        if (!saved) return NULL;
+        disabled = getenv("HV_NO_FAST_RESUME") != NULL;
+        __atomic_store_n(&off, disabled, __ATOMIC_RELAXED);
+    }
+    HvMachine *m = cpu->m;
+    HvPerCpu *p = cpu->pc_state;
+    if (disabled || !m->chain || m->trace || m->log >= 2 || !p ||
+        va == m->stop_pc || va == m->stop_pc2 || cpu->halted || cpu->off)
+        return resume_refused(cpu, 0, saved);
+    if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED))
+        return resume_refused(cpu, 1, saved);
+    if ((p->irq_line && !(daif & HV_PSTATE_I)) || (p->fiq_line && !(daif & HV_PSTATE_F)))
+        return resume_refused(cpu, 2, saved);
+    if (cpu->timer_due) {
+#ifdef __ANDROID__
+        uint64_t now = saved ? hv_host_counter() : hv_android_counter_read(hv_android_counter_hz);
+#else
+        uint64_t now = hv_host_counter();
+#endif
+        if (now >= cpu->timer_due) return resume_refused(cpu, 3, saved);
+    }
+    int kernel = flags & HV_BLOCK_EL1;
+    if ((int)((va >> 55) & 1) != kernel || (va & 3)) return resume_refused(cpu, 5, saved);
+    uint64_t tag = va ^ cpu->ijc_salt[kernel];
+    uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+    void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    if (!code && saved) {
+        code = hv_ijc_resolve_saved(cpu, va, flags);
+        if (code) __atomic_store_n(&p->perf.resume_resolved,
+            __atomic_load_n(&p->perf.resume_resolved, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    }
+    if (!code) return resume_refused(cpu, 4, saved);
+    if (m->stats_interval) m->stats.fast_resumes++;
+    __atomic_store_n(&p->perf.fast_resumes,
+        __atomic_load_n(&p->perf.fast_resumes, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    return code;
+}
+
+void *hv_exception_resume(HvCpu *cpu) {
+    uint32_t flags = hv_block_state_flags(cpu, cpu->el, cpu->spsel, cpu->pstate_extra);
+    void *code = resume_target(cpu, cpu->pc, flags, cpu->daif, 1);
+    if (code) cpu->exit_reason = HV_EXIT_BRANCH;
+    return code;
+}
+
+#ifdef __ANDROID__
+/* Bind the library's thunk locally; native test executables still import it. */
+__attribute__((visibility("protected")))
+int hv_exception_light(HvCpu *cpu, const HvHelperInfo *info) {
+    /* clock_gettime and logging may clobber live SIMD. The hardware-counter
+       capability is initialized once before vCPUs start; zero keeps the full path. */
+    uint64_t hz = hv_android_counter_hz;
+    if (!hz || cpu->m->trace || cpu->m->log >= 2) return 0;
+    unsigned op = info->op & 15, el, spsel;
+    uint64_t va, extra, daif;
+    if (op == HV_OP_ERET) {
+        uint64_t spsr = cpu->spsr_el1;
+        el = return_el(spsr);
+        spsel = el ? spsr & 1 : 0;
+        extra = spsr & PSTATE_EXTRA_MASK;
+        daif = spsr & HV_PSTATE_DAIF;
+        va = cpu->elr_el1;
+    } else if (op == HV_OP_EXCEPTION && (info->insn & 0xffe0001f) == 0xd4000001) {
+        uint64_t offset = cpu->el == 0 ? 0x400 : cpu->spsel ? 0x200 : 0;
+        va = (cpu->vbar_el1 & ~0x7ffull) + offset;
+        el = spsel = 1;
+        extra = cpu->pstate_extra;
+        if (!((cpu->sctlr_el1 >> 23) & 1)) extra |= HV_PSTATE_PAN;
+        daif = HV_PSTATE_DAIF;
+    } else return 0;
+    uint64_t start = hv_android_counter_read(hz);
+    void *code = resume_target(cpu, va, hv_block_state_flags(cpu, el, spsel, extra), daif, 0);
+    if (!code) return 0; /* Still the original state: the full helper executes the instruction once. */
+    if (op == HV_OP_ERET) hv_eret(cpu);
+    else hv_take_exception(cpu, HV_EXC_SYNC,
+        HV_EC_SVC64 << 26 | 1u << 25 | ((info->insn >> 5) & 0xffff), 0, 0, info->pc + 4);
+    cpu->exit_reason = HV_EXIT_BRANCH;
+    cpu->helper_ret = (uint64_t)(uintptr_t)code;
+    HvPerCpu *p = cpu->pc_state;
+    __atomic_store_n(&p->perf.light_resumes,
+        __atomic_load_n(&p->perf.light_resumes, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->perf.helper_calls[op],
+        __atomic_load_n(&p->perf.helper_calls[op], __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    if (cpu->m->stats_interval) cpu->m->stats.helper[op]++;
+    __atomic_store_n(&p->perf.helper_ticks[op],
+        __atomic_load_n(&p->perf.helper_ticks[op], __ATOMIC_RELAXED) + hv_android_counter_read(hz) - start, __ATOMIC_RELAXED);
+    return 1;
+}
+#endif
 
 static HvCpu *cpu_by_mpidr(HvMachine *m, uint64_t mpidr) {
     for (int i = 0; i < m->ncpus; i++)
@@ -239,6 +370,10 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         cpu->pc = pc + 4;
         cpu->exit_reason = cpu->halted ? HV_EXIT_HALT : HV_EXIT_BRANCH; /* CPU_OFF: the dispatcher parks it */
         return 1;
+    }
+    if (opc == 0 && ll == 3 && !imm16 && cpu->el == 1 && cpu->m->smc_stub) {
+        cpu->x[0] = UINT64_MAX;
+        return 0;
     }
     if (opc == 1 && ll == 0) { /* BRK */
         hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_BRK << 26 | 1u << 25 | imm16, 0, 0, pc);

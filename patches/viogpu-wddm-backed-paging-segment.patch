@@ -1,0 +1,179 @@
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -499,6 +499,11 @@
+     VioGpuAdapterClose();
+     HWClose();
+     ExDeleteNPagedLookasideList(&m_PresentFenceLookaside);
++    if (m_PagingMemory != NULL)
++    {
++        MmFreeContiguousMemory(m_PagingMemory);
++        m_PagingMemory = NULL;
++    }
+ 
+     // Gate entries: every armed entry's event-ring fence has completed by
+     // now (HWClose drains the ctrl queue), so anything left is a fired
+@@ -614,6 +619,16 @@
+     if (!NT_SUCCESS(Status))
+     {
+         DbgPrint(TRACE_LEVEL_WARNING, ("GetPCIInfo failed with status 0x%X\n", Status));
++    }
++
++    if (m_PagingMemory == NULL)
++    {
++        PHYSICAL_ADDRESS low = {}, high = {}, boundary = {};
++        high.QuadPart = MAXLONGLONG;
++        m_PagingMemory = MmAllocateContiguousMemorySpecifyCache(
++            PAGING_MEMORY_SIZE, low, high, boundary, MmCached);
++        if (m_PagingMemory == NULL) return STATUS_INSUFFICIENT_RESOURCES;
++        RtlZeroMemory(m_PagingMemory, PAGING_MEMORY_SIZE);
+     }
+ 
+     Status = HWInit(m_DeviceInfo.TranslatedResourceList);
+@@ -911,19 +926,22 @@
+ // The segment topology shared by DXGKQAITYPE_QUERYSEGMENT3 and 4: segment 1
+ // is the CPU-invisible aperture, optional segment 2 the CPU-visible host
+ // shmem window.
+-template <typename SEGMENTOUT> static void FillPagingBufferInfo(SEGMENTOUT *pSegmentInfo)
+-{
++template <typename SEGMENTOUT> static NTSTATUS FillPagingBufferInfo(SEGMENTOUT *pSegmentInfo, UINT nbSegments)
++{
++    if (nbSegments < 2)
++    {
++        return STATUS_NOT_SUPPORTED;
++    }
+     // Room for the monitored-fence deferral to stamp a VIOGPU_DMA_PRIVATE
+     // into each paging buffer's private data (SIGNAL_MONITORED_FENCE); 0
+     // forces the build-time early write and pollers see fence values before
+     // the GPU work completes.
+     pSegmentInfo->PagingBufferPrivateDataSize = sizeof(VIOGPU_DMA_PRIVATE);
+-    // 0 = paging buffers from SYSTEM memory.  Segment 1 is the CPU-INVISIBLE
+-    // aperture: pointing the paging pool there leaves
+-    // VIDMM_DMA_POOL::BeginCPUAccess with nothing to map, and every TDR's
+-    // debug-info collection bugchecks 0x7E instead of recovering.
+-    pSegmentInfo->PagingBufferSegmentId = 0;
++    // Use the final, RAM-backed segment; blob BAR ranges have no backing
++    // until a RESOURCE_MAP_BLOB command covers them.
++    pSegmentInfo->PagingBufferSegmentId = nbSegments;
+     pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
++    return STATUS_SUCCESS;
+ }
+ 
+ template <typename DESC> static void FillApertureSegment(DESC *pDesc)
+@@ -948,6 +966,29 @@
+     pDesc->Flags.CacheCoherent = TRUE;
+     pDesc->Flags.CpuVisible = TRUE;
+     pDesc->Flags.DirectFlip = TRUE;
++}
++
++template <typename DESC> void VioGpuAdapter::FillPagingSegment(DESC *descriptor)
++{
++    descriptor->BaseAddress.QuadPart = PAGING_GPU_BASE_VA;
++    descriptor->CpuTranslatedAddress = MmGetPhysicalAddress(m_PagingMemory);
++    descriptor->Size = descriptor->CommitLimit = PAGING_MEMORY_SIZE;
++    descriptor->Flags.CpuVisible = TRUE;
++    descriptor->Flags.CacheCoherent = TRUE;
++}
++
++NTSTATUS VioGpuAdapter::FillPagingMemory(ULONGLONG address, SIZE_T bytes, ULONG pattern)
++{
++    // SegmentAddress includes the GPU segment base, not a blob BAR offset.
++    if (address < PAGING_GPU_BASE_VA) return STATUS_INVALID_PARAMETER;
++    ULONGLONG offset = address - PAGING_GPU_BASE_VA;
++    if (m_PagingMemory == NULL || offset > PAGING_MEMORY_SIZE ||
++        bytes > PAGING_MEMORY_SIZE - offset || (offset & 3) || (bytes & 3))
++        return STATUS_INVALID_PARAMETER;
++    PULONG destination = (PULONG)((PUCHAR)m_PagingMemory + (SIZE_T)offset);
++    for (SIZE_T i = 0; i < bytes / sizeof(ULONG); i++) destination[i] = pattern;
++    KeMemoryBarrier();
++    return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo)
+@@ -1106,14 +1147,20 @@
+                 }
+ 
+                 DXGK_QUERYSEGMENTOUT3 *pSegmentInfo = (DXGK_QUERYSEGMENTOUT3 *)pQueryAdapterInfo->pOutputData;
+-                const UINT nbSegments = m_VioDev.shmem.available ? 2 : 1;
++                const UINT nbSegments = PagingSegmentId();
+                 pSegmentInfo->NbSegment = nbSegments;
+                 if (pSegmentInfo->pSegmentDescriptor)
+                 {
+                     RtlZeroMemory(pSegmentInfo->pSegmentDescriptor, sizeof(DXGK_SEGMENTDESCRIPTOR3) * nbSegments);
+-                    FillPagingBufferInfo(pSegmentInfo);
++                    NTSTATUS status = FillPagingBufferInfo(pSegmentInfo, nbSegments);
++                    if (!NT_SUCCESS(status))
++                    {
++                        return status;
++                    }
++                    if (m_PagingMemory == NULL) return STATUS_DEVICE_NOT_READY;
+                     FillApertureSegment(&pSegmentInfo->pSegmentDescriptor[0]);
+-                    if (nbSegments == 2)
++                    FillPagingSegment(&pSegmentInfo->pSegmentDescriptor[nbSegments - 1]);
++                    if (m_VioDev.shmem.available)
+                     {
+                         FillShmemSegment(&pSegmentInfo->pSegmentDescriptor[1]);
+                     }
+@@ -1139,7 +1186,7 @@
+                 }
+ 
+                 DXGK_QUERYSEGMENTOUT4 *pSegmentInfo = (DXGK_QUERYSEGMENTOUT4 *)pQueryAdapterInfo->pOutputData;
+-                const UINT nbSegments = m_VioDev.shmem.available ? 2 : 1;
++                const UINT nbSegments = PagingSegmentId();
+ 
+                 // Two-call contract: the first call has NbSegment == 0 (and no
+                 // descriptor array); report only the segment count and touch
+@@ -1151,7 +1198,11 @@
+                 }
+ 
+                 pSegmentInfo->NbSegment = nbSegments;
+-                FillPagingBufferInfo(pSegmentInfo);
++                NTSTATUS status = FillPagingBufferInfo(pSegmentInfo, nbSegments);
++                if (!NT_SUCCESS(status))
++                {
++                    return status;
++                }
+ 
+                 // pSegmentDescriptor is a BYTE* stride array: dxgkrnl OWNS
+                 // SegmentDescriptorStride (its per-element size, matching the
+@@ -1168,8 +1219,11 @@
+                     return STATUS_INVALID_PARAMETER;
+                 }
+                 RtlZeroMemory(pSegmentInfo->pSegmentDescriptor, stride * nbSegments);
++                if (m_PagingMemory == NULL) return STATUS_DEVICE_NOT_READY;
+                 FillApertureSegment((DXGK_SEGMENTDESCRIPTOR4 *)pSegmentInfo->pSegmentDescriptor);
+-                if (nbSegments == 2)
++                FillPagingSegment((DXGK_SEGMENTDESCRIPTOR4 *)(
++                    pSegmentInfo->pSegmentDescriptor + stride * (nbSegments - 1)));
++                if (m_VioDev.shmem.available)
+                 {
+                     FillShmemSegment((DXGK_SEGMENTDESCRIPTOR4 *)(pSegmentInfo->pSegmentDescriptor + stride));
+                 }
+--- a/viogpu3d/viogpu_adapter.h
++++ b/viogpu3d/viogpu_adapter.h
+@@ -101,6 +101,13 @@
+     }
+ 
+     static const ULONGLONG SHMEM_GPU_BASE_VA = 0x700000000;
++    static const SIZE_T PAGING_MEMORY_SIZE = 16 * 1024 * 1024;
++    static const ULONGLONG PAGING_GPU_BASE_VA = 0x800000000;
++    UINT PagingSegmentId() const { return m_VioDev.shmem.available ? 3 : 2; }
++    NTSTATUS FillPagingMemory(ULONGLONG address, SIZE_T bytes, ULONG pattern);
++  private:
++    PVOID m_PagingMemory = NULL;
++    template <typename DESC> void FillPagingSegment(DESC *descriptor);
+   private:
+     DEVICE_OBJECT *m_pPhysicalDevice;
+     DXGKRNL_INTERFACE m_DxgkInterface;
+--- a/viogpu3d/driver.cpp
++++ b/viogpu3d/driver.cpp
+@@ -713,6 +713,10 @@
+             {
+                 if (pBuildPagingBuffer->Fill.hAllocation == NULL)
+                 {
++                    if (pBuildPagingBuffer->Fill.Destination.SegmentId == pAdapter->PagingSegmentId())
++                        return pAdapter->FillPagingMemory(
++                            pBuildPagingBuffer->Fill.Destination.SegmentAddress.QuadPart,
++                            pBuildPagingBuffer->Fill.FillSize, pBuildPagingBuffer->Fill.FillPattern);
+                     DbgPrint(TRACE_LEVEL_VERBOSE,
+                              ("<--- %s (fill) no allocation specified\n", __FUNCTION__));
+                     return STATUS_SUCCESS;

@@ -1,0 +1,35 @@
+<resources>
+    <style name="Theme.WindowsArm64" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#4F46A5</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">#E6DEFF</item>
+        <item name="colorOnPrimaryContainer">#1B1257</item>
+        <item name="colorSecondary">#605C71</item>
+        <item name="colorOnSecondary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#E7DFF8</item>
+        <item name="colorOnSecondaryContainer">#1D192B</item>
+        <item name="colorSurface">#FEF7FF</item>
+        <item name="colorOnSurface">#1D1B20</item>
+        <item name="colorOnSurfaceVariant">#49454F</item>
+        <item name="colorSurfaceContainerLow">#F7F1FA</item>
+        <item name="colorOutline">#79747E</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowBackground">?attr/colorSurface</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">?attr/colorSurface</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+
+    <style name="HomeCard" parent="Widget.Material3.CardView.Filled">
+        <item name="cardCornerRadius">24dp</item>
+        <item name="cardBackgroundColor">?attr/colorSurfaceContainerLow</item>
+        <item name="strokeWidth">0dp</item>
+    </style>
+
+    <style name="HomeButton" parent="Widget.Material3.Button.OutlinedButton">
+        <item name="android:minHeight">48dp</item>
+        <item name="android:layout_marginTop">8dp</item>
+    </style>
+</resources>

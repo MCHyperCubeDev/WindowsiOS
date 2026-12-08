@@ -1,0 +1,79 @@
+--- a/droidvm_gpu_probe.c
++++ b/droidvm_gpu_probe.c
+@@ -138,6 +138,11 @@
+     D3D12_RESOURCE_BARRIER barrier = { 0 };
+     D3D12_RANGE read_range = { 0 };
+     D3D12_RANGE write_range = { 0, 0 };
++    D3D12_RESOURCE_DESC buffer_desc = { 0 };
++    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = { 0 };
++    D3D12_TEXTURE_COPY_LOCATION copy_source = { 0 };
++    D3D12_TEXTURE_COPY_LOCATION copy_destination = { 0 };
++    UINT64 readback_size = 0;
+     ID3D12Device *device = NULL;
+     ID3D12CommandQueue *queue = NULL;
+     ID3D12CommandAllocator *allocator = NULL;
+@@ -221,17 +226,20 @@
+     ID3D12Device_CreateRenderTargetView(device, target, NULL, rtv_handle);
+ 
+     readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
+-    texture_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
++    ID3D12Device_GetCopyableFootprints(device, &texture_desc, 0, 1, 0,
++                                      &footprint, NULL, NULL, &readback_size);
++    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    buffer_desc.Width = readback_size;
++    buffer_desc.Height = 1;
++    buffer_desc.DepthOrArraySize = 1;
++    buffer_desc.MipLevels = 1;
++    buffer_desc.SampleDesc.Count = 1;
++    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+     hr = ID3D12Device_CreateCommittedResource(
+-        device, &readback_heap, D3D12_HEAP_FLAG_NONE, &texture_desc,
++        device, &readback_heap, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+         D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource,
+         (void **)&readback);
+     print_hr("  CreateCommittedResource(readback)", hr);
+-    if (FAILED(hr))
+-        goto done;
+-
+-    hr = ID3D12GraphicsCommandList_Reset(command_list, allocator, NULL);
+-    print_hr("  CommandList.Reset", hr);
+     if (FAILED(hr))
+         goto done;
+ 
+@@ -247,7 +255,14 @@
+     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     ID3D12GraphicsCommandList_ResourceBarrier(command_list, 1, &barrier);
+-    ID3D12GraphicsCommandList_CopyResource(command_list, readback, target);
++    copy_source.pResource = target;
++    copy_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    copy_source.SubresourceIndex = 0;
++    copy_destination.pResource = readback;
++    copy_destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    copy_destination.PlacedFootprint = footprint;
++    ID3D12GraphicsCommandList_CopyTextureRegion(command_list, &copy_destination,
++                                                0, 0, 0, &copy_source, NULL);
+ 
+     hr = ID3D12GraphicsCommandList_Close(command_list);
+     print_hr("  CommandList.Close", hr);
+@@ -282,12 +297,18 @@
+     if (wait_result != WAIT_OBJECT_0)
+         goto done;
+ 
+-    read_range.End = k_size * 4;
++    read_range.End = (SIZE_T)readback_size;
+     hr = ID3D12Resource_Map(readback, 0, &read_range, &mapped);
+     print_hr("  Resource.Map(readback)", hr);
+     if (FAILED(hr))
+         goto done;
+-    ok = pixels_match((const BYTE *)mapped);
++    ok = 1;
++    for (UINT row = 0; row < k_size; row++) {
++        const BYTE *pixels = (const BYTE *)mapped + footprint.Offset +
++                             row * footprint.Footprint.RowPitch;
++        for (UINT column = 0; column < k_size; column++)
++            ok &= pixels_match(pixels + column * 4);
++    }
+     ID3D12Resource_Unmap(readback, 0, &write_range);
+ 
+ done:

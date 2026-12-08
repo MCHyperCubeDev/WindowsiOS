@@ -86,6 +86,9 @@ typedef struct HvCpu {
     uint64_t ijc_tab[16];    /* 0x440: each flags value's branch-cache table (ijc + flags * table size) */
     uint64_t gaddend[4];     /* 0x4c0: host addends of the pages groups of accesses on one base register were checked in (translate_mem) */
     uint64_t xjump_thunk;    /* 0x4e0: hv_xjump_thunk */
+    /* Point into the real TLB, so its permission changes and remote invalidations
+       invalidate these windows too; no copied mapping can outlive its entry. */
+    HvTlbEntry *read_window[3]; /* 0x4e8: EL0, EL1, EL1 with PAN */
     /* 0x500: what tags in the return tables (ret_tab) are xored with, [0] user, [1] kernel.
        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
@@ -95,6 +98,11 @@ typedef struct HvCpu {
     uint64_t vbar_el1;         /* 0x528 */
     uint64_t contextidr_el1;   /* 0x530 */
     uint64_t mdscr_el1;        /* 0x538 */
+#ifdef __ANDROID__
+    uint8_t cross_buffer[32];  /* 0x540: one noncontiguous cross-page access */
+    uint64_t cross_first, cross_second, cross_meta; /* 0x560: checked host pointers and copy counts */
+    uint8_t *cross_vector_buffer; /* 0x578: per-vCPU 64-byte structure-transfer staging */
+#endif
     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -212,6 +220,12 @@ typedef struct HvCpu {
 #define HV_CPU_MDSCR_EL1   0x538
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
+#define HV_CPU_READ_WINDOW 0x4e8
+#define HV_CPU_CROSS_BUFFER 0x540
+#define HV_CPU_CROSS_FIRST  0x560
+#define HV_CPU_CROSS_SECOND 0x568
+#define HV_CPU_CROSS_META   0x570
+#define HV_CPU_CROSS_VECTOR_BUFFER 0x578
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -221,6 +235,14 @@ typedef struct HvCpu {
 #define HV_CPU_TLB_EL      32 /* between a slot's tables */
 
 _Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, read_window) == HV_CPU_READ_WINDOW, "HvCpu layout");
+#ifdef __ANDROID__
+_Static_assert(offsetof(HvCpu, cross_buffer) == HV_CPU_CROSS_BUFFER, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cross_first) == HV_CPU_CROSS_FIRST, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cross_second) == HV_CPU_CROSS_SECOND, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cross_meta) == HV_CPU_CROSS_META, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cross_vector_buffer) == HV_CPU_CROSS_VECTOR_BUFFER, "HvCpu layout");
+#endif
 _Static_assert(offsetof(HvCpu, pc) == HV_CPU_PC, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, nzcv) == HV_CPU_NZCV, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, exit_routine) == HV_CPU_EXIT, "HvCpu layout");
@@ -274,6 +296,7 @@ enum {
     HV_EXIT_HALT,        /* PSCI off, or a test asked to stop */
     HV_EXIT_FLUSH,       /* translated code was invalidated (IC, self-modifying code) */
     HV_EXIT_FAULT_LOOP,  /* fetching the exception vector itself faulted: the guest is dead */
+    HV_EXIT_PAUSE,       /* host requested a checkpoint at the dispatcher boundary */
 };
 
 /* PSTATE bits as laid out in SPSR. */

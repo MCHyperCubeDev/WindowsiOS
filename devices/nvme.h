@@ -27,6 +27,7 @@ typedef struct HvNvmeCq {
     uint8_t phase;
     uint8_t ien;
     uint8_t irq_pending;
+    uint32_t used;
     int valid;
 } HvNvmeCq;
 
@@ -58,8 +59,21 @@ typedef struct HvNvme {
     uint8_t *io_buf;
     uint32_t io_buf_cap;
     uint64_t rd_bytes, wr_bytes;
+#ifdef __ANDROID__
+    uint64_t io_ops, io_errors, io_ticks;
+    uint64_t io_max_ticks, io_flush_ops, io_started_at, io_pending;
+    uint64_t io_queue_ticks, io_completion_ticks, io_completion_max_ticks;
+    int completions_pending;
+    struct HvNvmeAsync *async;
+#endif
 } HvNvme;
 
 HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *serial);
+/* Poll with the machine device lock held; workers never access guest memory. */
+void hv_nvme_poll(HvNvme *nv);
+int hv_nvme_has_completions(const HvNvme *nv);
+/* CPUs must be stopped. Drain before changing disk access or saving device state. */
+int hv_nvme_drain(HvNvme *nv);
+void hv_nvme_stop(HvNvme *nv);
 
 #endif

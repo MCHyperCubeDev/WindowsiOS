@@ -1,8 +1,12 @@
 #include "nvme.h"
+#ifdef __ANDROID__
+#include "platform.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #define NVME_BAR_SIZE 0x4000
 #define NVME_MAX_XFER (2u << 20) /* 2 MB MDTS */
@@ -32,6 +36,118 @@ typedef struct NvmeCqe {
     uint16_t cid;
     uint16_t status; /* bit 0: phase, bits 15:1: status code */
 } NvmeCqe;
+
+#ifdef __ANDROID__
+#define NVME_IO_JOBS 16
+typedef struct {
+    NvmeCmd cmd;
+    HvNvmeSq sq;
+    uint16_t sqid, status;
+    uint32_t bytes, capacity, origin_cpu;
+    uint64_t offset, generation, sq_generation, cq_generation, ticks;
+    uint64_t queued_at, started_at, finished_at;
+    uint8_t *buffer;
+    int flush_after, shutdown;
+} NvmeJob;
+
+typedef struct HvNvmeAsync {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t thread;
+    /* Single worker: tail is submitted, completed is finished on the host,
+       and head is posted back to the guest. All three are protected by mu. */
+    uint64_t head, tail, completed;
+    uint64_t generation, sq_generation[HV_NVME_MAX_QUEUES], cq_generation[HV_NVME_MAX_QUEUES];
+    unsigned next_queue;
+    int stopping, shutdown;
+    NvmeJob jobs[NVME_IO_JOBS];
+} HvNvmeAsync;
+
+/* Runs one job on the host. Called with a->mu dropped: it may block for the whole transfer. */
+static void run_job(HvNvme *nv, NvmeJob *job) {
+    uint64_t start = hv_host_counter();
+    job->started_at = start;
+    if (!job->status) {
+        int result = 0;
+        switch (job->cmd.opc) {
+        case 0x00: result = hv_disk_flush(nv->disk); break;
+        case 0x01: result = hv_disk_write(nv->disk, job->offset, job->buffer, job->bytes); break;
+        case 0x02: result = hv_disk_read(nv->disk, job->offset, job->buffer, job->bytes); break;
+        case 0x08: {
+            const uint8_t zero[65536] = {0};
+            uint32_t left = job->bytes;
+            uint64_t offset = job->offset;
+            while (left && !result) {
+                uint32_t count = left < sizeof zero ? left : (uint32_t)sizeof zero;
+                result = hv_disk_write(nv->disk, offset, zero, count);
+                offset += count;
+                left -= count;
+            }
+            break;
+        }
+        }
+        if (!result && job->flush_after) result = hv_disk_flush(nv->disk);
+        if (result) job->status = 0x0004;
+    }
+    job->finished_at = hv_host_counter();
+    job->ticks = job->finished_at - start;
+}
+
+static void *io_worker(void *opaque) {
+    HvNvme *nv = opaque;
+    HvNvmeAsync *a = nv->async;
+    pthread_mutex_lock(&a->mu);
+    for (;;) {
+        while (a->completed == a->tail && !a->stopping)
+            pthread_cond_wait(&a->cv, &a->mu);
+        if (a->completed == a->tail && a->stopping) break;
+        NvmeJob *job = &a->jobs[a->completed % NVME_IO_JOBS];
+        __atomic_store_n(&nv->io_started_at, hv_host_counter(), __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&a->mu);
+
+        run_job(nv, job);
+
+        pthread_mutex_lock(&a->mu);
+        unsigned origin_cpu = job->origin_cpu;
+        a->completed++;
+        __atomic_store_n(&nv->io_started_at, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&nv->completions_pending, 1, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&a->cv);
+        pthread_mutex_unlock(&a->mu);
+
+        hv_machine_wake(nv->m);
+        if (origin_cpu && origin_cpu < (unsigned)nv->m->ncpus && nv->m->cpus[origin_cpu])
+            hv_cpu_wake(nv->m->cpus[origin_cpu]);
+        /* Every loop iteration and condition-variable wait must own mu. */
+        pthread_mutex_lock(&a->mu);
+    }
+    pthread_mutex_unlock(&a->mu);
+    return NULL;
+}
+
+static int start_io(HvNvme *nv) {
+    HvNvmeAsync *a = calloc(1, sizeof *a);
+    if (!a) return -1;
+    if (pthread_mutex_init(&a->mu, NULL)) { free(a); return -1; }
+    if (pthread_cond_init(&a->cv, NULL)) {
+        pthread_mutex_destroy(&a->mu);
+        free(a);
+        return -1;
+    }
+    nv->async = a;
+    if (pthread_create(&a->thread, NULL, io_worker, nv) != 0) {
+        nv->async = NULL;
+        pthread_cond_destroy(&a->cv);
+        pthread_mutex_destroy(&a->mu);
+        free(a);
+        return -1;
+    }
+    return 0;
+}
+
+static int submit_io(HvNvme *nv, const HvNvmeSq *sq, uint16_t qid, const NvmeCmd *cmd, int shutdown);
+static void poll_io_locked(HvNvme *nv);
+#endif
 
 static uint32_t page_size_of(const HvNvme *nv) {
     uint32_t mps = (nv->cc >> 7) & 0xf;
@@ -106,9 +222,9 @@ static void nvme_update_intx(HvNvme *nv) {
     hv_pci_set_intx(&nv->pci, (active & ~nv->intms) != 0);
 }
 
-static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint32_t dw0, uint16_t status_code) {
+static int post_cqe(HvNvme *nv, const HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint32_t dw0, uint16_t status_code) {
     HvNvmeCq *cq = &nv->cq[sq->cqid];
-    if (!cq->valid || !cq->size) return;
+    if (!cq->valid || !cq->size || cq->used >= cq->size) return 0;
 
     NvmeCqe cqe = {
         .dw0 = dw0,
@@ -120,6 +236,7 @@ static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint
     };
     uint64_t cqe_pa = cq->pa + (uint64_t)cq->tail * 16u;
     hv_phys_write(nv->m, cqe_pa, &cqe, 16);
+    cq->used++;
 
     if (++cq->tail >= cq->size) {
         cq->tail = 0;
@@ -134,6 +251,7 @@ static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint
             nvme_update_intx(nv);
         }
     }
+    return 1;
 }
 
 static void pad_ascii(uint8_t *dst, size_t len, const char *s) {
@@ -284,7 +402,12 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
     case 0x00: { /* Delete I/O Submission Queue */
         uint16_t qid = (uint16_t)(cmd->cdw10 & 0xffff);
         if (qid == 0 || qid >= HV_NVME_MAX_QUEUES) status = 0x0101; /* Invalid Queue Identifier */
-        else nv->sq[qid] = (HvNvmeSq){0};
+        else {
+            nv->sq[qid] = (HvNvmeSq){0};
+#ifdef __ANDROID__
+            nv->async->sq_generation[qid]++;
+#endif
+        }
         break;
     }
     case 0x01: { /* Create I/O Submission Queue */
@@ -295,6 +418,9 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
             status = 0x0101;
         } else {
             nv->sq[qid] = (HvNvmeSq){.pa = cmd->prp1, .size = qsize, .cqid = cqid, .valid = 1};
+#ifdef __ANDROID__
+            nv->async->sq_generation[qid]++;
+#endif
         }
         break;
     }
@@ -306,6 +432,9 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
         if (qid == 0 || qid >= HV_NVME_MAX_QUEUES) status = 0x0101;
         else {
             nv->cq[qid] = (HvNvmeCq){0};
+#ifdef __ANDROID__
+            nv->async->cq_generation[qid]++;
+#endif
             nvme_update_intx(nv);
         }
         break;
@@ -319,6 +448,9 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
             status = 0x0101;
         } else {
             nv->cq[qid] = (HvNvmeCq){.pa = cmd->prp1, .size = qsize, .irq_vec = iv, .phase = 1, .ien = ien, .valid = 1};
+#ifdef __ANDROID__
+            nv->async->cq_generation[qid]++;
+#endif
         }
         break;
     }
@@ -364,6 +496,7 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
     post_cqe(nv, sq, 0, cmd->cid, dw0, status);
 }
 
+#ifndef __ANDROID__
 static uint8_t *ensure_io_buf(HvNvme *nv, uint32_t bytes) {
     if (bytes <= nv->io_buf_cap) return nv->io_buf;
     uint8_t *nb = realloc(nv->io_buf, bytes);
@@ -400,6 +533,9 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
             status = 0x0004;
             break;
         }
+#ifdef __ANDROID__
+        uint64_t io_start = hv_host_counter();
+#endif
         if (cmd->opc == 0x02) {
             if (hv_disk_read(nv->disk, off, buf, bytes) != 0 ||
                 nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1) != 0) {
@@ -415,6 +551,11 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
                 nv->wr_bytes += bytes;
             }
         }
+#ifdef __ANDROID__
+        nv->io_ticks += hv_host_counter() - io_start;
+        nv->io_ops++;
+        nv->io_errors += status != 0;
+#endif
         break;
     }
     case 0x08: { /* Write Zeroes */
@@ -448,22 +589,225 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
 
     post_cqe(nv, sq, sqid, cmd->cid, 0, status);
 }
+#else
+static int submit_io(HvNvme *nv, const HvNvmeSq *sq, uint16_t qid, const NvmeCmd *cmd, int shutdown) {
+    HvNvmeAsync *a = nv->async;
+    pthread_mutex_lock(&a->mu);
+    int full = a->tail - a->head == NVME_IO_JOBS;
+    NvmeJob *slot = &a->jobs[a->tail % NVME_IO_JOBS];
+    uint8_t *buffer = slot->buffer;
+    uint32_t capacity = slot->capacity;
+    pthread_mutex_unlock(&a->mu);
+    if (full) return 0;
+    NvmeJob job = {.cmd = *cmd, .sq = *sq, .sqid = qid, .shutdown = shutdown,
+        .generation = a->generation, .sq_generation = a->sq_generation[qid],
+        .cq_generation = a->cq_generation[sq->cqid], .buffer = buffer, .capacity = capacity,
+        .origin_cpu = hv_self && hv_self->m == nv->m ? hv_self->index : 0};
+    if (cmd->nsid != 1 && cmd->nsid != 0xffffffffu) job.status = 0x000b;
+    if (!job.status) {
+        switch (cmd->opc) {
+        case 0x00: case 0x09: break;
+        case 0x01: case 0x02: case 0x08: {
+            uint64_t lba = ((uint64_t)cmd->cdw11 << 32) | cmd->cdw10;
+            job.bytes = ((cmd->cdw12 & 0xffff) + 1u) * 512u;
+            if (lba > nv->disk->size / 512 || job.bytes > nv->disk->size - lba * 512 ||
+                (cmd->opc != 0x08 && job.bytes > NVME_MAX_XFER)) {
+                job.status = 0x0080;
+                break;
+            }
+            job.offset = lba * 512;
+            job.flush_after = cmd->opc != 0x02 && (!(nv->vwc_feat & 1) || (cmd->cdw12 & (1u << 30)));
+            if (cmd->opc != 0x08) {
+                if (job.bytes > job.capacity) {
+                    uint8_t *larger = realloc(job.buffer, job.bytes);
+                    if (larger) { job.buffer = larger; job.capacity = job.bytes; }
+                    else job.status = 0x0004;
+                }
+                if (!job.status && cmd->opc == 0x01 &&
+                    nvme_dma_prp(nv, cmd->prp1, cmd->prp2, job.buffer, job.bytes, 0))
+                    job.status = 0x0004;
+            }
+            break;
+        }
+        default: job.status = 0x0001; break;
+        }
+    }
+    pthread_mutex_lock(&a->mu);
+    job.queued_at = hv_host_counter();
+    a->jobs[a->tail++ % NVME_IO_JOBS] = job;
+    nv->io_pending++;
+    pthread_cond_signal(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+    return 1;
+}
+#endif
 
 static void drain_sq(HvNvme *nv, uint16_t qid) {
     HvNvmeSq *sq = &nv->sq[qid];
     if (!sq->valid || !sq->size) return;
     int guard = 0;
     while (sq->head != sq->tail && guard++ < 4096) {
+        HvNvmeCq *cq = &nv->cq[sq->cqid];
+        if (!cq->valid || !cq->size || cq->used >= cq->size) break;
         NvmeCmd cmd;
         uint64_t cmd_pa = sq->pa + (uint64_t)sq->head * 64u;
         if (hv_phys_read(nv->m, cmd_pa, &cmd, 64) != 0) break;
-        if (++sq->head >= sq->size) sq->head = 0;
-        if (qid == 0) process_admin_cmd(nv, sq, &cmd);
+        HvNvmeSq next = *sq;
+        if (++next.head >= sq->size) next.head = 0;
+#ifdef __ANDROID__
+        if (qid && !submit_io(nv, &next, qid, &cmd, 0)) break;
+        sq->head = next.head;
+        if (!qid) process_admin_cmd(nv, sq, &cmd);
+        else break; /* One command per queue per pass keeps multiple queues fair. */
+#else
+        sq->head = next.head;
+        if (!qid) process_admin_cmd(nv, sq, &cmd);
         else process_io_cmd(nv, sq, qid, &cmd);
+#endif
     }
 }
 
+#ifdef __ANDROID__
+static void poll_io_locked(HvNvme *nv) {
+    HvNvmeAsync *a = nv->async;
+    if (!a) return;
+    __atomic_store_n(&nv->completions_pending, 0, __ATOMIC_RELEASE);
+    for (;;) {
+        pthread_mutex_lock(&a->mu);
+        NvmeJob *job = a->head == a->completed ? NULL : &a->jobs[a->head % NVME_IO_JOBS];
+        pthread_mutex_unlock(&a->mu);
+        if (!job) break;
+        int current = job->generation == a->generation;
+        if (current && !job->shutdown)
+            current = nv->sq[job->sqid].valid && nv->cq[job->sq.cqid].valid &&
+                job->sq_generation == a->sq_generation[job->sqid] &&
+                job->cq_generation == a->cq_generation[job->sq.cqid];
+        if (current && !job->shutdown) {
+            HvNvmeCq *cq = &nv->cq[job->sq.cqid];
+            if (cq->used >= cq->size) break;
+            if (!job->status && job->cmd.opc == 0x02 &&
+                nvme_dma_prp(nv, job->cmd.prp1, job->cmd.prp2, job->buffer, job->bytes, 1))
+                job->status = 0x0004;
+            post_cqe(nv, &job->sq, job->sqid, job->cmd.cid, 0, job->status);
+        } else if (current && job->shutdown && a->shutdown == 2) {
+            if (job->status) nv->csts |= 2; /* CFS: never acknowledge a failed flush as durable. */
+            else nv->csts = (nv->csts & ~(3u << 2)) | (2u << 2);
+            a->shutdown = 0;
+        }
+        nv->io_ops++;
+        nv->io_errors += job->status != 0;
+        nv->io_ticks += job->ticks;
+        nv->io_queue_ticks += job->started_at - job->queued_at;
+        uint64_t completion_ticks = hv_host_counter() - job->finished_at;
+        nv->io_completion_ticks += completion_ticks;
+        if (completion_ticks > nv->io_completion_max_ticks) nv->io_completion_max_ticks = completion_ticks;
+        if (job->ticks > nv->io_max_ticks) nv->io_max_ticks = job->ticks;
+        nv->io_flush_ops += job->cmd.opc == 0x00 || job->flush_after;
+        if (!job->status) {
+            if (job->cmd.opc == 0x02) nv->rd_bytes += job->bytes;
+            if (job->cmd.opc == 0x01 || job->cmd.opc == 0x08) nv->wr_bytes += job->bytes;
+        }
+        pthread_mutex_lock(&a->mu);
+        a->head++;
+        nv->io_pending--;
+        pthread_mutex_unlock(&a->mu);
+    }
+    if (!(nv->csts & 1)) return;
+    for (unsigned pass = 0; pass < NVME_IO_JOBS; pass++) {
+        int progress = 0, waiting = 0;
+        for (unsigned i = 0; i < HV_NVME_MAX_QUEUES - 1; i++) {
+            unsigned qid = 1 + a->next_queue++ % (HV_NVME_MAX_QUEUES - 1);
+            uint16_t head = nv->sq[qid].head;
+            drain_sq(nv, qid);
+            progress |= nv->sq[qid].head != head;
+            waiting |= nv->sq[qid].valid && nv->sq[qid].head != nv->sq[qid].tail;
+        }
+        if (!waiting && a->shutdown == 1) {
+            NvmeCmd flush = {.nsid = 1};
+            HvNvmeSq sq = {0};
+            if (submit_io(nv, &sq, 0, &flush, 1)) a->shutdown = 2;
+        }
+        if (!progress) break;
+    }
+}
+#endif
+
+int hv_nvme_has_completions(const HvNvme *nv) {
+#ifdef __ANDROID__
+    return nv && __atomic_load_n(&nv->completions_pending, __ATOMIC_ACQUIRE);
+#else
+    (void)nv;
+    return 0;
+#endif
+}
+
+void hv_nvme_poll(HvNvme *nv) {
+#ifdef __ANDROID__
+    if (!nv || !nv->async) return;
+    pthread_mutex_lock(&nv->mu);
+    poll_io_locked(nv);
+    drain_sq(nv, 0);
+    pthread_mutex_unlock(&nv->mu);
+#else
+    (void)nv;
+#endif
+}
+
+int hv_nvme_drain(HvNvme *nv) {
+#ifdef __ANDROID__
+    if (!nv || !nv->async) return 0;
+    HvNvmeAsync *a = nv->async;
+    uint64_t last_head = UINT64_MAX;
+    for (;;) {
+        hv_nvme_poll(nv);
+        pthread_mutex_lock(&a->mu);
+        if (a->completed != a->tail) {
+            pthread_cond_wait(&a->cv, &a->mu);
+            pthread_mutex_unlock(&a->mu);
+            continue;
+        }
+        int pending = a->head != a->tail;
+        uint64_t head = a->head;
+        pthread_mutex_unlock(&a->mu);
+        if (pending && head != last_head) { last_head = head; continue; }
+        if (!pending) {
+            for (unsigned i = 1; i < HV_NVME_MAX_QUEUES; i++)
+                pending |= nv->sq[i].valid && nv->sq[i].head != nv->sq[i].tail;
+        }
+        if (pending) { errno = EBUSY; return -1; }
+        return 0;
+    }
+#else
+    (void)nv;
+    return 0;
+#endif
+}
+
+void hv_nvme_stop(HvNvme *nv) {
+#ifdef __ANDROID__
+    if (!nv || !nv->async) return;
+    HvNvmeAsync *a = nv->async;
+    (void)hv_nvme_drain(nv);
+    pthread_mutex_lock(&a->mu);
+    a->stopping = 1;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+    pthread_join(a->thread, NULL);
+    for (unsigned i = 0; i < NVME_IO_JOBS; i++) free(a->jobs[i].buffer);
+    pthread_cond_destroy(&a->cv);
+    pthread_mutex_destroy(&a->mu);
+    free(a);
+    nv->async = NULL;
+#else
+    (void)nv;
+#endif
+}
+
 static void nvme_reset_ctrl(HvNvme *nv) {
+#ifdef __ANDROID__
+    nv->async->generation++;
+    nv->async->shutdown = 0;
+#endif
     memset(nv->sq, 0, sizeof nv->sq);
     memset(nv->cq, 0, sizeof nv->cq);
     nv->csts = 0;
@@ -530,15 +874,29 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
             if (!is_cq) {
                 if (nv->sq[qid].valid && nv->sq[qid].size) {
                     nv->sq[qid].tail = (uint16_t)(val % nv->sq[qid].size);
-                    drain_sq(nv, qid);
+                    if (!qid) drain_sq(nv, qid);
+#ifdef __ANDROID__
+                    else poll_io_locked(nv);
+#else
+                    else drain_sq(nv, qid);
+#endif
                 }
             } else {
                 if (nv->cq[qid].valid && nv->cq[qid].size) {
-                    nv->cq[qid].head = (uint16_t)(val % nv->cq[qid].size);
+                    HvNvmeCq *cq = &nv->cq[qid];
+                    uint16_t head = (uint16_t)(val % cq->size);
+                    uint32_t freed = (head + cq->size - cq->head) % cq->size;
+                    if (!freed && cq->used == cq->size) freed = cq->size;
+                    if (freed > cq->used) freed = cq->used;
+                    cq->used -= freed;
+                    cq->head = head;
                     if (nv->cq[qid].head == nv->cq[qid].tail) {
                         nv->cq[qid].irq_pending = 0;
                         nvme_update_intx(nv);
                     }
+#ifdef __ANDROID__
+                    poll_io_locked(nv);
+#endif
                 }
             }
         }
@@ -572,10 +930,21 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
             nvme_reset_ctrl(nv);
         }
         uint32_t shn = (w >> 14) & 3;
+#ifdef __ANDROID__
+        if (shn && (nv->csts & 1) && !nv->async->shutdown && !(nv->csts & (3u << 2))) {
+            nv->async->shutdown = 1;
+            nv->csts = (nv->csts & ~(3u << 2)) | (1u << 2);
+            poll_io_locked(nv);
+        } else if (!shn) {
+            nv->async->shutdown = 0;
+            nv->csts &= ~(3u << 2);
+        }
+#else
         if (shn != 0) {
             hv_disk_flush(nv->disk);
             nv->csts = (nv->csts & ~(3u << 2)) | (2u << 2); /* SHST = 2 (shutdown complete) */
         }
+#endif
         break;
     }
     case 0x24: nv->aqa = w; break;
@@ -591,10 +960,14 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
 
 HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *serial) {
     HvNvme *nv = calloc(1, sizeof *nv);
+    if (!nv) return NULL;
     nv->m = m;
     nv->disk = disk;
     if (serial) snprintf(nv->serial, sizeof nv->serial, "%s", serial);
     pthread_mutex_init(&nv->mu, NULL);
+#ifdef __ANDROID__
+    if (start_io(nv)) { pthread_mutex_destroy(&nv->mu); free(nv); return NULL; }
+#endif
 
     /* CAP: MQES=1023, CQR=1, TO=20, DSTRD=0, CSS=1 (NVM), MPSMIN=0 (4KB), MPSMAX=4 (64KB) */
     nv->cap = 1023ull | (1ull << 16) | (20ull << 24) | (1ull << 37) | (0ull << 48) | (4ull << 52);
@@ -611,6 +984,11 @@ HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *seri
     nv->pci.opaque = nv;
     nv->pci.bar_read = nvme_bar_read;
     nv->pci.bar_write = nvme_bar_write;
-    hv_pcie_attach(bus, &nv->pci);
+    if (hv_pcie_attach(bus, &nv->pci) < 0) {
+        hv_nvme_stop(nv);
+        pthread_mutex_destroy(&nv->mu);
+        free(nv);
+        return NULL;
+    }
     return nv;
 }

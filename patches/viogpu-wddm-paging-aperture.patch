@@ -1,0 +1,17 @@
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -918,11 +918,9 @@
+     // forces the build-time early write and pollers see fence values before
+     // the GPU work completes.
+     pSegmentInfo->PagingBufferPrivateDataSize = sizeof(VIOGPU_DMA_PRIVATE);
+-    // 0 = paging buffers from SYSTEM memory.  Segment 1 is the CPU-INVISIBLE
+-    // aperture: pointing the paging pool there leaves
+-    // VIDMM_DMA_POOL::BeginCPUAccess with nothing to map, and every TDR's
+-    // debug-info collection bugchecks 0x7E instead of recovering.
+-    pSegmentInfo->PagingBufferSegmentId = 0;
++    // VidMm requires an aperture segment for paging DMA; segment 0
++    // leaves the paging process without a DMA allocation on Windows ARM64.
++    pSegmentInfo->PagingBufferSegmentId = 1;
+     pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
+ }
+ 

@@ -1,0 +1,409 @@
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -21,6 +21,7 @@
+ #include "npt_feedback.h"
+ #include "npt_heap12.h"
+ #include "npt_hostmem.h"
++#include "npt_library.h"
+ #include "npt_overrides.h"
+ #include "npt_profile.h"
+ #include "npt_queue.h"
+@@ -470,6 +471,183 @@
+       }
+    }
+    if (!err) err = npt_creation_write(file, tag, records, count);
++   free(records);
++   return err;
++}
++
++/* Decode the archive's canonical bytes, independent of host GUID layout. */
++static GUID
++npt_creation_guid(const uint8_t *p)
++{
++   GUID iid = {0};
++   iid.Data1 = (uint32_t)p[0] | (uint32_t)p[1] << 8 |
++               (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++   iid.Data2 = (uint16_t)p[4] | (uint16_t)p[5] << 8;
++   iid.Data3 = (uint16_t)p[6] | (uint16_t)p[7] << 8;
++   memcpy(iid.Data4, p + 8, 8);
++   return iid;
++}
++
++static int
++npt_creation_validate_renderer(const struct npt_creation_record *r)
++{
++   const GUID iid = npt_creation_guid(r->iid);
++   const npt_object_type type = npt_object_type_from_iid(&iid);
++   /* Unknown GUIDs resolve to IUnknown in the protocol helper. Never accept
++    * that fallback, a base interface, or a type from another Create family. */
++   if (type == NPT_OBJECT_TYPE_IUNKNOWN || (uint32_t)type != r->object_type)
++      return ENOTSUP;
++   switch (r->kind) {
++   case NPT_CREATION_FACTORY1:
++      return !r->parent_id && !r->argument && !r->flags &&
++         npt_object_type_has_ancestor(type, NPT_OBJECT_TYPE_IDXGIFACTORY) ? 0 : ENOTSUP;
++   case NPT_CREATION_DEVICE12_DEFAULT:
++      return !r->parent_id && !r->flags && r->argument <= UINT32_MAX &&
++         npt_object_type_has_ancestor(type, NPT_OBJECT_TYPE_ID3D12DEVICE) ? 0 : ENOTSUP;
++   case NPT_CREATION_FENCE12:
++      return r->parent_id && !(r->flags & ~7u) &&
++         npt_object_type_has_ancestor(type, NPT_OBJECT_TYPE_ID3D12FENCE) ? 0 : ENOTSUP;
++   default:
++      return ENOTSUP;
++   }
++}
++
++static void npt_context_unregister_locked(struct npt_context *, struct hash_entry *);
++
++/* The import holds object_mutex throughout replay; all other context activity
++ * must have been stopped by the caller (the archive is not a GPU snapshot). */
++static int
++npt_context_replay_create(const struct npt_creation_record *r, void *parent,
++                          void **object, void *cookie)
++{
++   struct npt_context *ctx = cookie;
++   struct npt_d3d_library *lib = npt_renderer_get_library();
++   const GUID iid = npt_creation_guid(r->iid);
++   HRESULT hr;
++   if (_mesa_hash_table_search(ctx->object_table, &r->id))
++      return EEXIST;
++   switch (r->kind) {
++   case NPT_CREATION_FACTORY1:
++      if (!lib || !lib->pfn_CreateDXGIFactory1) return ENOSYS;
++      hr = lib->pfn_CreateDXGIFactory1(&iid, object);
++      break;
++   case NPT_CREATION_DEVICE12_DEFAULT:
++      if (!lib || !lib->pfn_D3D12CreateDevice) return ENOSYS;
++      hr = lib->pfn_D3D12CreateDevice(NULL, (D3D_FEATURE_LEVEL)r->argument,
++                                      &iid, object);
++      break;
++   case NPT_CREATION_FENCE12: {
++      if (!parent) return EINVAL;
++      PFN_ID3D12Device_CreateFence fn = NPT_COM_VTBL_FUNC(
++         PFN_ID3D12Device_CreateFence, npt_com_vtable(parent),
++         NPT_VTBL_ID3D12Device_CreateFence);
++      if (!fn) return ENOSYS;
++      hr = fn(parent, r->argument, (D3D12_FENCE_FLAGS)r->flags, &iid, object);
++      break;
++   }
++   default:
++      return ENOTSUP;
++   }
++   /* replay destroys a non-NULL failure output before prior successes. */
++   if (NPT_FAILED(hr) || !*object) return EIO;
++   void *identity = npt_object_identity_of(*object);
++   if (npt_identity_find_locked(ctx, identity)) return ENOTSUP;
++   /* Unlike the ordinary best-effort registration path, import must report
++    * every allocation failure and leave neither half of a mapping behind. */
++   struct npt_object *e = calloc(1, sizeof(*e));
++   struct npt_identity *ident = calloc(1, sizeof(*ident));
++   uint64_t *ids = malloc(sizeof(*ids));
++   if (!e || !ident || !ids) {
++      free(e); free(ident); free(ids);
++      return ENOMEM;
++   }
++   e->id = r->id;
++   e->type = (npt_object_type)r->object_type;
++   e->host_ptr = *object;
++   e->identity = identity;
++   e->regs = 1;
++   e->has_creation = e->creation_attempted = true;
++   e->creation = *r;
++   *ids = r->id;
++   ident->unknown = identity;
++   ident->primary_id = r->id;
++   ident->ids = ids;
++   ident->count = ident->cap = 1;
++   struct hash_entry *ie = _mesa_hash_table_insert(ctx->identity_table, identity, ident);
++   struct hash_entry *oe = ie ? _mesa_hash_table_insert(ctx->object_table, &e->id, e) : NULL;
++   if (!oe) {
++      if (ie) _mesa_hash_table_remove(ctx->identity_table, ie);
++      free(ids); free(ident); free(e);
++      return ENOMEM;
++   }
++   return 0;
++}
++
++static void
++npt_context_replay_destroy(const struct npt_creation_record *r, void *object,
++                           void *cookie)
++{
++   struct npt_context *ctx = cookie;
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &r->id);
++   if (entry && ((struct npt_object *)entry->data)->host_ptr == object)
++      npt_context_unregister_locked(ctx, entry);
++   npt_com_release(object);
++}
++
++static bool
++npt_context_creation_empty(const struct npt_context *ctx)
++{
++   if (ctx->object_table->entries || ctx->identity_table->entries ||
++       !list_is_empty(&ctx->rings) || !list_is_empty(&ctx->deferred_releases) ||
++       !list_is_empty(&ctx->async_create.queue) || ctx->async_create.thread_count ||
++       ctx->object_waiters || ctx->cs_fatal_error || ctx->sync_maps.count ||
++       ctx->destroyed_ring_count || ctx->ring_monitor.started ||
++       ctx->async_create.stop || ctx->wait_ring.id || ctx->multi_ring ||
++       !list_is_empty(&ctx->event_pending_arms) ||
++       !list_is_empty(&ctx->event_pending_fences) ||
++       ctx->feedback.pending_count ||
++       (ctx->resource_table && ctx->resource_table->entries) ||
++       (ctx->pending_blob_table && ctx->pending_blob_table->entries) ||
++       (ctx->heap_import_table && ctx->heap_import_table->entries) ||
++       (ctx->feedback.table && ctx->feedback.table->entries) ||
++       (ctx->event_proxies && ctx->event_proxies->entries))
++      return false;
++   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->sync_queues); i++)
++      if (ctx->sync_queues[i]) return false;
++   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->gate_ring); i++) {
++#if defined(__linux__)
++      if (ctx->gate_ring[i].fd >= 0) return false;
++#elif defined(__APPLE__)
++      if (ctx->gate_ring[i].handle) return false;
++#else
++      if (ctx->gate_ring[i].read_fd >= 0 || ctx->gate_ring[i].write_fd >= 0)
++         return false;
++#endif
++   }
++   return true;
++}
++
++int
++npt_context_import_creations(struct npt_context *ctx, FILE *file, uint64_t tag)
++{
++   if (!ctx || !file || !tag || !ctx->object_table || !ctx->identity_table)
++      return EINVAL;
++   struct npt_creation_record *records = NULL;
++   uint32_t count = 0;
++   int err = npt_creation_read(file, tag, &records, &count);
++   if (err) return err;
++   for (uint32_t i = 0; i < count && !err; i++)
++      err = npt_creation_validate_renderer(&records[i]);
++   if (!err) {
++      const struct npt_creation_replay_callbacks callbacks = {
++         .create = npt_context_replay_create,
++         .destroy = npt_context_replay_destroy,
++      };
++      mtx_lock(&ctx->object_mutex);
++      err = npt_context_creation_empty(ctx) ?
++         npt_creation_replay(records, count, &callbacks, ctx) : EBUSY;
++      mtx_unlock(&ctx->object_mutex);
++   }
+    free(records);
+    return err;
+ }
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -535,4 +535,14 @@
+ int npt_context_export_creations(struct npt_context *ctx, FILE *file,
+                                   uint64_t protocol_tag);
+ 
++/* Recreate the restricted archive through the loaded host COM backend. Caller
++ * must stop all context operations for the entire call. Requires empty object,
++ * resource, ring, feedback and pending-work state; EBUSY preserves old state.
++ * Validates all renderer IID/type/kind/flags before creating anything. Failure
++ * removes every imported ID and releases all COM outputs in reverse order.
++ * Success transfers one reference per ID to the normal COM_RELEASE path.
++ * This restores creation arguments only, not GPU contents or fence progress. */
++int npt_context_import_creations(struct npt_context *ctx, FILE *file,
++                                  uint64_t protocol_tag);
++
+ #endif /* NPT_CONTEXT_H */
+diff --git a/tests/npt_creation_import_test.c b/tests/npt_creation_import_test.c
+new file mode 100644
+--- /dev/null
++++ b/tests/npt_creation_import_test.c
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: MIT
++ * Mock COM backend linked to the production context/archive implementation.
++ */
++#include "npt_context.h"
++#include "npt_library.h"
++#include <stdarg.h>
++
++void npt_log(const char *fmt, ...) { (void)fmt; }
++void os_log_message(const char *message) { fputs(message, stderr); }
++static uint32_t hash_id(const void *p) { return (uint32_t)*(const uint64_t *)p; }
++static bool equal_id(const void *a, const void *b)
++{ return *(const uint64_t *)a == *(const uint64_t *)b; }
++struct mock { void **vtable; unsigned refs, number; };
++static struct mock objects[3];
++static unsigned calls, fail_at, null_at, releases[16], release_count;
++static bool alias;
++static HRESULT NPT_STDMETHODCALLTYPE query(void *self, const GUID *iid, void **out)
++{ (void)iid; *out = self; ((struct mock *)self)->refs++; return NPT_S_OK; }
++static ULONG NPT_STDMETHODCALLTYPE addref(void *self)
++{ return ++((struct mock *)self)->refs; }
++static ULONG NPT_STDMETHODCALLTYPE release(void *self)
++{
++   struct mock *m = self; assert(m->refs);
++   if (!--m->refs) releases[release_count++] = m->number;
++   return m->refs;
++}
++static HRESULT make(unsigned number, void **out)
++{
++   assert(!*out); calls++;
++   if (calls == null_at) return NPT_S_OK;
++   struct mock *m = &objects[alias && number == 2 ? 1 : number];
++   m->refs++; *out = m;
++   return calls == fail_at ? NPT_E_FAIL : NPT_S_OK;
++}
++static HRESULT NPT_STDMETHODCALLTYPE factory(const IID *iid, void **out)
++{ assert(!memcmp(iid, &NPT_IID_IDXGIFactory1, sizeof(*iid))); return make(0, out); }
++static HRESULT NPT_STDMETHODCALLTYPE device(IUnknown *adapter,
++   D3D_FEATURE_LEVEL level, const IID *iid, void **out)
++{
++   assert(!adapter && level == 0xb000);
++   assert(!memcmp(iid, &NPT_IID_ID3D12Device, sizeof(*iid)));
++   return make(1, out);
++}
++static HRESULT NPT_STDMETHODCALLTYPE fence(void *self, UINT64 value,
++   D3D12_FENCE_FLAGS flags, const IID *iid, void **out)
++{
++   assert(self == &objects[1] && value == 1234 && flags == 0);
++   assert(!memcmp(iid, &NPT_IID_ID3D12Fence, sizeof(*iid)));
++   return make(2, out);
++}
++static struct npt_d3d_library library;
++struct npt_d3d_library *npt_renderer_get_library(void) { return &library; }
++static void *vtable[37];
++static void set_iid(struct npt_creation_record *r, GUID iid)
++{
++   for (unsigned i = 0; i < 4; i++) r->iid[i] = iid.Data1 >> (i * 8);
++   for (unsigned i = 0; i < 2; i++) {
++      r->iid[4+i] = iid.Data2 >> (i * 8);
++      r->iid[6+i] = iid.Data3 >> (i * 8);
++   }
++   memcpy(r->iid + 8, iid.Data4, 8);
++}
++static struct npt_creation_record records[3];
++static int run(struct npt_context *ctx)
++{
++   FILE *f = tmpfile(); assert(f);
++   assert(npt_creation_write(f, 123, records, 3) == 0); rewind(f);
++   int err = npt_context_import_creations(ctx, f, 123); fclose(f); return err;
++}
++static void empty(struct npt_context *ctx)
++{
++   assert(!ctx->object_table->entries && !ctx->identity_table->entries);
++   for (unsigned i = 0; i < 3; i++) assert(!objects[i].refs);
++}
++int main(void)
++{
++   vtable[0] = (void *)query; vtable[1] = (void *)addref;
++   vtable[2] = (void *)release; vtable[36] = (void *)fence;
++   for (unsigned i = 0; i < 3; i++) objects[i] = (struct mock){vtable, 0, i};
++   library.pfn_CreateDXGIFactory1 = factory;
++   library.pfn_D3D12CreateDevice = device;
++   struct npt_context ctx = {0};
++   assert(mtx_init(&ctx.object_mutex, mtx_plain) == thrd_success);
++   list_inithead(&ctx.rings); list_inithead(&ctx.deferred_releases);
++   list_inithead(&ctx.async_create.queue);
++   list_inithead(&ctx.event_pending_arms); list_inithead(&ctx.event_pending_fences);
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx.gate_ring); i++) {
++#if defined(__linux__)
++      ctx.gate_ring[i].fd = -1;
++#elif !defined(__APPLE__)
++      ctx.gate_ring[i].read_fd = ctx.gate_ring[i].write_fd = -1;
++#endif
++   }
++   ctx.object_table = _mesa_hash_table_create(NULL, hash_id, equal_id);
++   ctx.identity_table = _mesa_pointer_hash_table_create(NULL);
++   records[0] = (struct npt_creation_record){.id=11, .kind=NPT_CREATION_FACTORY1,
++      .object_type=NPT_OBJECT_TYPE_IDXGIFACTORY1};
++   records[1] = (struct npt_creation_record){.id=22, .kind=NPT_CREATION_DEVICE12_DEFAULT,
++      .object_type=NPT_OBJECT_TYPE_ID3D12DEVICE, .argument=0xb000};
++   records[2] = (struct npt_creation_record){.id=33, .parent_id=22,
++      .kind=NPT_CREATION_FENCE12, .object_type=NPT_OBJECT_TYPE_ID3D12FENCE,
++      .argument=1234};
++   set_iid(&records[0], NPT_IID_IDXGIFactory1);
++   set_iid(&records[1], NPT_IID_ID3D12Device);
++   set_iid(&records[2], NPT_IID_ID3D12Fence);
++   assert(run(&ctx) == 0 && calls == 3 && ctx.object_table->entries == 3);
++   /* Metadata survives registration and exports the same creation graph. */
++   FILE *f = tmpfile(); assert(f);
++   assert(npt_context_export_creations(&ctx, f, 123) == 0); rewind(f);
++   struct npt_creation_record *read = NULL; uint32_t count = 0;
++   assert(!npt_creation_read(f, 123, &read, &count) && count == 3);
++   for (unsigned i = 0; i < 3; i++) {
++      bool found = false;
++      for (unsigned j = 0; j < 3; j++)
++         if (read[j].id == records[i].id) {
++            assert(read[j].object_type == records[i].object_type);
++            assert(read[j].parent_id == records[i].parent_id);
++            assert(!memcmp(read[j].iid, records[i].iid, 16)); found = true;
++         }
++      assert(found);
++   }
++   free(read); fclose(f);
++   unsigned old_calls = calls;
++   assert(run(&ctx) == EBUSY && calls == old_calls && ctx.object_table->entries == 3);
++   for (unsigned i = 3; i-- > 0;) {
++      npt_context_unregister_object(&ctx, records[i].id); release(&objects[i]);
++   }
++   empty(&ctx);
++   for (unsigned failure = 1; failure <= 3; failure++) {
++      calls = release_count = 0; fail_at = failure;
++      assert(run(&ctx) == EIO && calls == failure); empty(&ctx);
++      assert(release_count == failure);
++      for (unsigned i = 0; i < failure; i++) assert(releases[i] == failure - i - 1);
++   }
++   fail_at = 0; null_at = 3; calls = release_count = 0;
++   assert(run(&ctx) == EIO); empty(&ctx); assert(release_count == 2);
++   null_at = 0; alias = true; calls = release_count = 0;
++   assert(run(&ctx) == ENOTSUP); empty(&ctx); alias = false;
++   records[2].flags = 0x80000000u; calls = 0;
++   assert(run(&ctx) != 0 && !calls); empty(&ctx); records[2].flags = 0;
++   records[2].object_type = NPT_OBJECT_TYPE_ID3D12DEVICE;
++   assert(run(&ctx) == ENOTSUP && !calls); empty(&ctx);
++   records[2].object_type = NPT_OBJECT_TYPE_ID3D12FENCE;
++   records[2].iid[0] ^= 0xff;
++   assert(run(&ctx) == ENOTSUP && !calls); empty(&ctx);
++   records[2].iid[0] ^= 0xff;
++   ctx.sync_maps.count = 1;
++   assert(run(&ctx) == EBUSY && !calls); ctx.sync_maps.count = 0;
++   ctx.resource_table = _mesa_hash_table_create(NULL, hash_id, equal_id);
++   uint64_t resource_id = 123;
++   struct hash_entry *resource = _mesa_hash_table_insert(ctx.resource_table,
++      &resource_id, &resource_id);
++   assert(resource && run(&ctx) == EBUSY && !calls);
++   assert(_mesa_hash_table_search(ctx.resource_table, &resource_id)->data == &resource_id);
++   _mesa_hash_table_remove(ctx.resource_table, resource);
++   _mesa_hash_table_destroy(ctx.resource_table, NULL); ctx.resource_table = NULL;
++   struct list_head pending_arm; list_addtail(&pending_arm, &ctx.event_pending_arms);
++   assert(run(&ctx) == EBUSY && !calls); list_del(&pending_arm);
++   npt_context_register_failed_object(&ctx, 77);
++   assert(run(&ctx) == EBUSY && !calls && ctx.object_table->entries == 1);
++   npt_context_unregister_object(&ctx, 77);
++   library.pfn_D3D12CreateDevice = NULL; calls = release_count = 0;
++   assert(run(&ctx) == ENOSYS && calls == 1 && release_count == 1); empty(&ctx);
++   _mesa_hash_table_destroy(ctx.object_table, NULL);
++   _mesa_hash_table_destroy(ctx.identity_table, NULL); mtx_destroy(&ctx.object_mutex);
++   puts("Neptune production import COM creation/registration/rollback/state tests passed");
++   return 0;
++}
+diff --git a/tests/run_npt_creation_import_test.sh b/tests/run_npt_creation_import_test.sh
+new file mode 100644
+--- /dev/null
++++ b/tests/run_npt_creation_import_test.sh
+@@ -0,0 +1,18 @@
++#!/bin/sh
++# Host mock-COM integration with the actual renderer context implementation.
++# Usage: sh tests/run_npt_creation_import_test.sh /path/to/renderer-build
++set -eu
++build=$(realpath "$1")
++root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT HUP INT TERM
++cd "$root"
++${CC:-cc} ${CFLAGS:-} -std=gnu11 -DHAVE_TIMESPEC_GET -DHAVE_CONFIG_H -imacros "$build/config.h" \
++ -ffunction-sections -fdata-sections \
++ -I"$build" -I"$build/src" -Isrc -Isrc/mesa -Isrc/mesa/compat \
++ -Isrc/mesa/pipe -Isrc/gallium/include -Isrc/gallium/auxiliary \
++ -Isrc/neptune -Isubprojects/directx-native/include \
++ tests/npt_creation_import_test.c src/neptune/npt_context.c \
++ src/neptune/npt_creation.c src/mesa/util/hash_table.c src/mesa/util/ralloc.c \
++ src/mesa/util/u_debug.c -pthread -Wl,--gc-sections -o "$out/test"
++"$out/test"

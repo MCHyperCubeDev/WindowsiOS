@@ -1,12 +1,15 @@
 #ifndef HENGEVM_MACHINE_H
 #define HENGEVM_MACHINE_H
 
-#include <TargetConditionals.h>
+#include "platform.h"
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "cpu.h"
 #include "jit_region.h"
+#include "mem_profile.h"
+struct HvJitProfile;
 
 /* Guest physical memory: RAM regions backed by host memory, and MMIO regions
    handled by device callbacks. The fast path only ever sees RAM. */
@@ -50,10 +53,44 @@ typedef struct HvBlock {
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
 #define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
 #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+#define HV_BLOCK_DATA_ALIGN 16u /* SCTLR.A: check alignment of each accessed element */
+#define HV_BLOCK_SP_ALIGN   32u /* SCTLR.SA/SA0 for this EL */
+
+static inline uint32_t hv_block_state_flags(const HvCpu *cpu, unsigned el, unsigned spsel, uint64_t extra) {
+    uint32_t flags = el ? HV_BLOCK_EL1 : 0;
+    if (el && spsel) flags |= HV_BLOCK_SPX;
+    if (el && (extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
+    uint32_t fpen = (cpu->cpacr_el1 >> 20) & 3;
+    if (fpen == 0 || fpen == 2 || (fpen == 1 && !el)) flags |= HV_BLOCK_FPOFF;
+#ifdef __ANDROID__
+    if (cpu->sctlr_el1 & (1u << 1)) flags |= HV_BLOCK_DATA_ALIGN;
+    if (cpu->sctlr_el1 & (el ? 1u << 3 : 1u << 4)) flags |= HV_BLOCK_SP_ALIGN;
+#endif
+    return flags;
+}
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
+/* A range of guest physical addresses that is really host memory: a virtio-gpu blob mapped
+   into the shared-memory BAR. Translated code reaches it inline, like RAM, instead of one
+   MMIO exit per access -- which is what made writing a command buffer cost ~1 us per 8 bytes. */
+#define HV_WINDOWS_PER_BLOCK 64
+typedef struct HvWindow {
+    uint64_t pa, size;
+    void *host;
+} HvWindow;
+typedef struct HvWindowBlock {
+    struct HvWindowBlock *next;
+    HvWindow entries[HV_WINDOWS_PER_BLOCK];
+} HvWindowBlock;
 #define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
+/* Bytes of translated code one block takes, measured on an Android Windows boot: 11.9 M
+   compilations over 5 region fills (the last 57% through) is 410-450 bytes per block of hot
+   part, literal pool and cold part. Rounded up to 512 for margin: a table that runs out
+   first would flush more often than the region needs to. The tables are sized from this, so
+   the old 160 made them 2.8x larger than the region could ever fill and took host memory the
+   guest page cache needed. */
+#define HV_BLOCK_BYTES_NOMINAL 512
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -176,6 +213,9 @@ typedef struct HvPerCpu {
     uint32_t nreq;
     struct { uint32_t op1, crn, crm, op2; uint64_t xt; } req[64]; /* TLBIs to apply */
     uint64_t req_seq, ack_seq;
+#ifdef __ANDROID__
+    uint32_t sync_waiters; /* waiters sleeping on the low word of ack_seq */
+#endif
     /* active: inside the dispatcher loop (0 while parked: WFI, powered off, at a
        flush barrier). tlb_live: active and not itself waiting for acks, i.e. it
        may be using TLB entries right now. */
@@ -189,6 +229,32 @@ typedef struct HvPerCpu {
     uint64_t large_2m_bloom[64];
     uint64_t large_big_bloom[8];
     uint64_t last_refill_key;
+    /* Written by the owning vCPU; diagnostics use relaxed atomic loads. */
+    struct {
+        uint64_t claim_waits, claim_wait_ticks;
+        uint64_t publish_waits, publish_wait_ticks;
+        uint64_t sync_waits, sync_wait_ticks;
+        uint64_t sync_sleeps;
+        uint64_t user_switches, user_switch_ticks, stash_hits, stash_entries;
+        uint64_t helper_calls[12], helper_ticks[12], fast_resumes;
+        uint64_t resume_fail[6], resume_resolved, light_resumes;
+        uint64_t refill_attempts, refill_successes;
+        uint64_t cross_refill_attempts, cross_refill_successes, cross_refill_walks;
+        uint64_t refill_failed[HV_REFILL_REASON_COUNT];
+    } perf;
+#ifdef HV_CROSS_JIT
+    void *cross_jit;
+#endif
+#ifdef __ANDROID__
+    HvStats run_stats; /* Hot counters and trace rings belong to the executing vCPU. */
+    HvMemProfile mem_profile;
+    /* Derived PA lookup only; TLB fill still checks the current guest walk. */
+    HvWindow window_hint;
+    uint64_t window_hint_seq, window_hint_hits, window_hint_scans;
+    uint8_t cross_vector_buffer[64] __attribute__((aligned(16)));
+    uint64_t fill_seen[HV_TLB_SIZE * 4 / 64]; /* scratch only when a fill list reaches capacity */
+    uint64_t fill_compactions[2], fill_records_removed[2];
+#endif
 } HvPerCpu;
 
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
@@ -198,8 +264,14 @@ typedef struct HvMachine {
     HvRam ram[HV_MAX_RAM];
     int nram;
     HvRam *main_ram;     /* the largest region: guest RAM */
+#ifdef __ANDROID__
+    HvRam *walk_ram;     /* non-overlapping main RAM, checked when RAM regions are added */
+#endif
     HvMmio mmio[HV_MAX_MMIO];
     int nmmio;
+    HvWindowBlock *windows;
+    int nwindows;
+    uint64_t window_seq;
 
     HvJitRegion jit;
     HvBlock *hash[HV_BLOCK_HASH];
@@ -207,6 +279,15 @@ typedef struct HvMachine {
     int nblocks;
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
     int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
+#ifdef __ANDROID__
+    int pause_requested; /* leave hv_run with architectural state spilled */
+    int protected_session;
+    int restore_gpu_backend;
+    uint64_t counter_bias;
+    uint64_t perf_translate_ticks;
+    uint64_t perf_map_runs, perf_map_insns, perf_map_memory_insns; /* Compiled coverage, not executed instructions. */
+    struct HvJitProfile *jit_profile;
+#endif
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
@@ -224,6 +305,7 @@ typedef struct HvMachine {
     int gen_checks;
     int trace;           /* print every block entered */
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
+    int smc_stub;
     int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
     uint64_t stat_slow_mem; /* hv_mem_emulate calls */
     uint64_t access_pc;  /* guest PC of the load/store being emulated, for logs */
@@ -238,20 +320,32 @@ typedef struct HvMachine {
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
        block (0: a same-page exit), and once chained, the target's physical page
-       (| 1) so that invalidating its code can unchain it. xchained lists them. */
+       (| 1) so that invalidating its code can unchain it. Chained slots are kept
+       in one bucket per target page, so invalidating a page walks just its own
+       bucket: it used to scan every chained slot in the machine, which grew with
+       the translations made and took milliseconds while holding tr_mu. */
+#define HV_XCHAIN_BUCKETS 65536u
     uint64_t *slot_xa, *slot_xpa;
-    uint32_t *xchained, nxchained;
+    uint32_t *xhead;         /* bucket -> first chained slot + 1 (0: empty) */
+    uint32_t *xnext;         /* slot -> next slot + 1 in its bucket */
+    uint32_t *xmark;         /* slot -> bucket + 1 it is listed in (0: unlisted) */
+    uint32_t nxchained;
     uint32_t nslots;
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;
+#ifdef HV_CROSS_JIT
+    uint32_t cross_jit_cache_bytes; /* TCG executable buffer, separate from HvJitRegion. */
+#endif
     HvPerCpu percpu[HV_MAX_CPUS];
     /* With more than one CPU, only the holder of this runs guest code (a fair
        ticket lock, handed over at every kick and while a CPU sleeps). */
     int big_lock_on;
     /* Devices, the GIC and the ICC registers: one CPU at a time (recursive). */
     pthread_mutex_t dev_mu;
-    /* Translating and inserting blocks, the JIT region and the slots. */
+    /* Claim cold misses by hash stripe, then publish under tr_mu. */
+    /* Independent claims must not bounce the same host cache line. */
+    struct { uint8_t busy, padding[63]; } translating[1024];
     pthread_mutex_t tr_mu;
     /* Stopping every CPU to flush all translations. */
     pthread_mutex_t stw_mu;
@@ -265,6 +359,14 @@ typedef struct HvMachine {
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
 } HvMachine;
+
+static inline HvStats *hv_run_stats(HvCpu *cpu) {
+#ifdef __ANDROID__
+    return &cpu->pc_state->run_stats;
+#else
+    return &cpu->m->stats;
+#endif
+}
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;
@@ -290,12 +392,27 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa);
 /* Drop the translations made from the RAM page holding pa (it was written, or the guest invalidated it). */
 void hv_invalidate_code(HvMachine *m, uint64_t pa);
+/* Records or forgets a cross-page chained exit. Both need tr_mu held (chaining and
+   invalidation already do). */
+void hv_xchain_add(HvMachine *m, uint32_t slot, uint64_t page_pa);
+void hv_xchain_drop(HvMachine *m, uint32_t slot);
+/* The busiest system registers or SYS operations since the last --stats reset. */
+unsigned hv_sysreg_hot(uint32_t *key, uint64_t *reads, uint64_t *writes, unsigned max);
+/* Maps a page-aligned run of guest physical addresses onto host memory, so accesses go
+   inline instead of through the MMIO helper. Only whole pages are mapped. Both calls are
+   rare (a blob mapping) and synchronise every CPU's TLB. */
+int hv_machine_map_window(HvMachine *m, uint64_t pa, void *host, uint64_t size);
+void hv_machine_unmap_window(HvMachine *m, uint64_t pa);
+void hv_machine_free_windows(HvMachine *m);
+HvWindow *hv_window_of(HvMachine *m, uint64_t pa);
+/* Scalar, TLS-free lookup for the SIMD-live refill path. */
+int hv_window_lookup(HvMachine *m, uint64_t pa, HvWindow *out);
 void hv_ret_clear(HvCpu *cpu);
 int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_STACK_WINDOW, HV_K_NATIVE_MAP, HV_K_CROSS_PAGE, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
@@ -323,6 +440,9 @@ uint64_t hv_cpu_post_tlbi(HvCpu *target, uint32_t op1, uint32_t crn, uint32_t cr
 uint64_t hv_cpu_post(HvCpu *target, uint32_t flags);
 /* Wait until target has done everything up to seq (or is parked, and will before it runs). */
 void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq);
+/* The same wait for every peer with a non-zero seq[] entry at once, so a TLBI costs the
+   slowest acknowledgement instead of the sum of them. */
+void hv_cpu_sync_all(HvCpu *self, const uint64_t *seq);
 /* The owner: do what other CPUs asked. */
 void hv_cpu_process_requests(HvCpu *cpu);
 void hv_big_lock(HvMachine *m);

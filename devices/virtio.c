@@ -11,10 +11,26 @@
 #define DEVICE 0x2000
 #define NOTIFY 0x3000
 #define NOTIFY_MULT 4
+#define SHM_CAP 0x84
+#define VIRTIO_PCI_CAP_SHARED_MEMORY_CFG 8
 
 #define DESC_F_NEXT 1
 #define DESC_F_WRITE 2
 #define DESC_F_INDIRECT 4
+
+static int trace_serial(const HvVirtio *v) {
+    return getenv("HV_VIRTIO_CFG_LOG") &&
+           v->pci.config[0] == 0xf4 && v->pci.config[1] == 0x1a &&
+           v->pci.config[2] == 0x43 && v->pci.config[3] == 0x10;
+}
+
+static void trace_serial_access(const HvVirtio *v, const char *rw, uint64_t off,
+                                uint64_t val, unsigned size) {
+    if (trace_serial(v))
+        fprintf(stderr, "virtio-serial: cfg %s +%llx size=%u val=%llx q=%u status=%02x\n",
+                rw, (unsigned long long)off, size, (unsigned long long)val,
+                v->qsel, v->status);
+}
 
 static void add_cap(HvVirtio *v, uint8_t at, uint8_t next, uint8_t type, uint32_t off, uint32_t len) {
     uint8_t *c = v->pci.config + at;
@@ -31,30 +47,53 @@ static void add_cap(HvVirtio *v, uint8_t at, uint8_t next, uint8_t type, uint32_
     }
 }
 
+static void add_shm_cap(HvVirtio *v, uint8_t at, uint8_t bar, uint64_t size) {
+    uint8_t *c = v->pci.config + at;
+    uint32_t offset = 0;
+    uint32_t length = (uint32_t)size;
+    uint32_t offset_hi = 0;
+    uint32_t length_hi = (uint32_t)(size >> 32);
+    c[0] = 0x09;
+    c[1] = 0;
+    c[2] = 24;
+    c[3] = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG;
+    c[4] = bar;
+    c[5] = 1; /* VIRTIO_GPU_SHM_ID_HOST_VISIBLE */
+    memcpy(c + 8, &offset, 4);
+    memcpy(c + 12, &length, 4);
+    memcpy(c + 16, &offset_hi, 4);
+    memcpy(c + 20, &length_hi, 4);
+}
+
 static void reset(HvVirtio *v) {
+    if (v->reset) v->reset(v);
     v->driver_features = 0;
     v->dfsel = v->gfsel = 0;
     v->status = 0;
     v->isr = 0;
     v->qsel = 0;
-    for (int i = 0; i < v->nq; i++) v->q[i] = (HvVirtq){.size = HV_VIRTQ_MAX_SIZE};
+    v->config_msix_vector = 0xffff;
+    for (int i = 0; i < v->nq; i++)
+        v->q[i] = (HvVirtq){.size = HV_VIRTQ_MAX_SIZE, .msix_vector = 0xffff};
     hv_pci_set_intx(&v->pci, 0);
 }
 
-static uint64_t common_read(HvVirtio *v, uint64_t off) {
+static uint64_t common_read(HvVirtio *v, uint64_t off, unsigned size) {
+    if (!size || size > 8) return ~0ull;
+    trace_serial_access(v, "read", off, 0, size);
     HvVirtq *q = v->qsel < v->nq ? &v->q[v->qsel] : NULL;
     switch (off) {
     case 0x00: return v->dfsel;
     case 0x04: return v->dfsel < 2 ? (uint32_t)(v->features >> (32 * v->dfsel)) : 0;
     case 0x08: return v->gfsel;
     case 0x0c: return v->gfsel < 2 ? (uint32_t)(v->driver_features >> (32 * v->gfsel)) : 0;
-    case 0x10: return 0xffff;                  /* config_msix_vector: no MSI-X */
+    case 0x10: return v->config_msix_vector;
     case 0x12: return v->nq;
     case 0x14: return v->status;
     case 0x15: return v->config_gen;
     case 0x16: return v->qsel;
     case 0x18: return q ? q->size : 0;
-    case 0x1a: return 0xffff;
+    case 0x1a: return q ? q->msix_vector : 0xffff;
     case 0x1c: return q ? q->enabled : 0;
     case 0x1e: return v->qsel;                 /* queue_notify_off = queue index */
     case 0x20: return q ? (uint32_t)q->desc : 0;
@@ -74,6 +113,8 @@ static void set64(uint64_t *f, uint64_t off, uint64_t v, unsigned size) {
 }
 
 static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size) {
+    if (!size || size > 8) return;
+    trace_serial_access(v, "write", off, val, size);
     HvVirtq *q = v->qsel < v->nq ? &v->q[v->qsel] : NULL;
     switch (off) {
     case 0x00: v->dfsel = (uint32_t)val; break;
@@ -85,10 +126,19 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
         }
         break;
     case 0x14:
+        if (v->pci.config[2] == 0x50 && v->pci.config[3] == 0x10)
+            fprintf(stderr, "virtio-gpu: status %02x -> %02x, negotiated features=%llx\n",
+                    v->status, (uint8_t)val, (unsigned long long)v->driver_features);
         if ((uint8_t)val == 0) reset(v);
         else v->status = (uint8_t)val;
         break;
     case 0x16: v->qsel = (uint16_t)val; break;
+    case 0x10:
+        v->config_msix_vector = val < v->pci.msix_nvec ? (uint16_t)val : 0xffff;
+        break;
+    case 0x1a:
+        if (q) q->msix_vector = val < v->pci.msix_nvec ? (uint16_t)val : 0xffff;
+        break;
     case 0x18:
         if (q && val && val <= HV_VIRTQ_MAX_SIZE && !(val & (val - 1))) q->size = (uint16_t)val;
         else if (q) /* the driver would index its rings by a size we do not use: say so */
@@ -107,12 +157,15 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
 
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvVirtio *v = d->opaque;
+    if (!size || size > 8) return ~0ull;
+    if (bar == v->shm_bar && v->shm_read) return v->shm_read(v, off, size);
     if (bar != BAR) return ~0ull;
-    if (off < ISR) return common_read(v, off);
+    if (off < ISR) return common_read(v, off, size);
     if (off < DEVICE) { /* ISR: reading clears it and drops the line */
         uint8_t isr = v->isr;
         v->isr = 0;
         hv_pci_set_intx(&v->pci, 0);
+        trace_serial_access(v, "isr", off, isr, size);
         return isr;
     }
     if (off < NOTIFY) {
@@ -124,6 +177,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         if (cfg_log) /* debugging: which device config fields the driver reads */
             fprintf(stderr, "virtio %04x:%04x config read +%u (%u) = %llx\n", v->pci.config[0] | v->pci.config[1] << 8,
                     v->pci.config[2] | v->pci.config[3] << 8, o, size, (unsigned long long)r);
+        trace_serial_access(v, "device", off, r, size);
         return r;
     }
     return 0;
@@ -131,13 +185,23 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
 
 static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, unsigned size) {
     HvVirtio *v = d->opaque;
+    if (!size || size > 8) return;
+    if (bar == v->shm_bar && v->shm_write) {
+        v->shm_write(v, off, val, size);
+        return;
+    }
     if (bar != BAR) return;
     if (off < ISR) {
         common_write(v, off, val, size);
     } else if (off >= DEVICE && off < NOTIFY) {
         if (v->config_write) v->config_write(v, (uint32_t)(off - DEVICE), val, size);
     } else if (off >= NOTIFY) {
-        int q = (int)((off - NOTIFY) / NOTIFY_MULT);
+        uint64_t queue = (off - NOTIFY) / NOTIFY_MULT;
+        if (queue >= v->nq) return;
+        int q = (int)queue;
+        if (trace_serial(v))
+            fprintf(stderr, "virtio-serial: notify q=%d enabled=%u status=%02x\n",
+                    q, q < v->nq ? v->q[q].enabled : 0, v->status);
         if (q < v->nq && v->q[q].enabled && (v->status & 4) && v->notify) v->notify(v, q); /* DRIVER_OK */
     }
 }
@@ -161,9 +225,35 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
     reset(v);
 }
 
+int hv_virtio_add_shared_memory(HvVirtio *v, int bar, uint64_t size,
+                                uint64_t (*read)(HvVirtio *v, uint64_t off, unsigned size),
+                                void (*write)(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)) {
+    if (!v || bar < 0 || bar >= 5 || !size || (size & (size - 1)) ||
+        v->shm_enabled || v->pci.bar_size[bar] || v->pci.bar_size[bar + 1] ||
+        v->pci.bar64[bar + 1]) return -1;
+    v->shm_bar = (uint8_t)bar;
+    v->shm_enabled = 1;
+    v->shm_size = size;
+    v->shm_read = read;
+    v->shm_write = write;
+    hv_pci_add_bar_flags(&v->pci, bar, size, 1, 1);
+    v->pci.config[0x70 + 1] = SHM_CAP;
+    add_shm_cap(v, SHM_CAP, (uint8_t)bar, size);
+    return 0;
+}
+
 void hv_virtio_interrupt(HvVirtio *v) {
     v->isr |= 1;
     hv_pci_set_intx(&v->pci, 1);
+}
+
+void hv_virtio_queue_interrupt(HvVirtio *v, int queue) {
+    if (queue < 0 || queue >= v->nq) return;
+    if (hv_pci_msix_enabled(&v->pci)) {
+        hv_pci_msix_notify(&v->pci, v->q[queue].msix_vector);
+        return;
+    }
+    hv_virtio_interrupt(v);
 }
 
 int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {

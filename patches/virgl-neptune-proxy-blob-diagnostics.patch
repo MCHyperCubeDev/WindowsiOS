@@ -1,0 +1,67 @@
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 11e2187..811f399 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -5,8 +5,10 @@
+ 
+ #include "proxy_context.h"
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <stdio.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -474,7 +476,15 @@ proxy_context_get_blob(struct virgl_context *base,
+       .blob_size = blob_size,
+       .blob_flags = blob_flags,
+    };
++   fprintf(stderr,
++           "proxy: create_blob send res=%u ctx=%d blob=%" PRIu64
++           " size=%" PRIu64 " flags=0x%x\n",
++           res_id, ctx->base.ctx_id, blob_id, blob_size, blob_flags);
+    if (!proxy_socket_send_request(&ctx->socket, &req, sizeof(req))) {
++      fprintf(stderr,
++              "proxy: create_blob send failed res=%u ctx=%d blob=%" PRIu64
++              " errno=%d\n",
++              res_id, ctx->base.ctx_id, blob_id, errno);
+       proxy_log("failed to get blob %" PRIu64, blob_id);
+       return -1;
+    }
+@@ -482,11 +492,23 @@ proxy_context_get_blob(struct virgl_context *base,
+    struct render_context_op_create_resource_reply reply;
+    int reply_fd;
+    int reply_fd_count;
++   fprintf(stderr,
++           "proxy: create_blob recv wait res=%u ctx=%d blob=%" PRIu64 "\n",
++           res_id, ctx->base.ctx_id, blob_id);
+    if (!proxy_socket_receive_reply_with_fds(&ctx->socket, &reply, sizeof(reply),
+                                             &reply_fd, 1, &reply_fd_count)) {
++      fprintf(stderr,
++              "proxy: create_blob recv failed res=%u ctx=%d blob=%" PRIu64
++              " errno=%d\n",
++              res_id, ctx->base.ctx_id, blob_id, errno);
+       proxy_log("failed to get reply of blob %" PRIu64, blob_id);
+       return -1;
+    }
++   fprintf(stderr,
++           "proxy: create_blob reply res=%u ctx=%d blob=%" PRIu64
++           " fd_count=%d type=%d map=0x%x format=0x%x\n",
++           res_id, ctx->base.ctx_id, blob_id, reply_fd_count, reply.fd_type,
++           reply.map_info, reply.export_format);
+ 
+    if (!reply_fd_count) {
+       proxy_log("invalid reply for blob %" PRIu64, blob_id);
+@@ -512,6 +534,11 @@ proxy_context_get_blob(struct virgl_context *base,
+       break;
+    }
+    if (!reply_fd_valid) {
++      fprintf(stderr,
++              "proxy: create_blob invalid fd res=%u ctx=%d blob=%" PRIu64
++              " fd=%d type=%d errno=%d\n",
++              res_id, ctx->base.ctx_id, blob_id, reply_fd, reply.fd_type,
++              errno);
+       proxy_log("invalid fd type %d for blob %" PRIu64, reply.fd_type, blob_id);
+       close(reply_fd);
+       return -1;

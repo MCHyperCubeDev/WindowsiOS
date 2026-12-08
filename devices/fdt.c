@@ -111,15 +111,17 @@ static void fdt_prop_strlist(Buf *st, Buf *strs, const char *name, const char *c
 #define PHANDLE_V2M  0x8007U
 #define PHANDLE_CPU0 0x8100U
 
-uint8_t *hv_fdt_build_virt(int ncpus, uint64_t ram_base, uint64_t ram_size, size_t *out_size) {
+uint8_t *hv_fdt_build_virt(int ncpus, uint64_t ram_base, uint64_t ram_size, size_t *out_size,
+                           const HvPlatformInfo *platform) {
     if (ncpus < 1 || ncpus > 64) return NULL;
 
     Buf st = {0}, strs = {0};
+    const char *model = platform && platform->product && *platform->product ? platform->product : "linux,dummy-virt";
 
     fdt_begin_node(&st, "");
     fdt_prop_u32(&st, &strs, "interrupt-parent", PHANDLE_GIC);
     fdt_prop_empty(&st, &strs, "dma-coherent");
-    fdt_prop_str(&st, &strs, "model", "linux,dummy-virt");
+    fdt_prop_str(&st, &strs, "model", model);
     fdt_prop_u32(&st, &strs, "#size-cells", 2);
     fdt_prop_u32(&st, &strs, "#address-cells", 2);
     fdt_prop_str(&st, &strs, "compatible", "linux,dummy-virt");

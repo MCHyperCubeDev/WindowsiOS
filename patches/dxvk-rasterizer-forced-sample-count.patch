@@ -1,0 +1,22 @@
+diff --git a/src/d3d11/d3d11_rasterizer.cpp b/src/d3d11/d3d11_rasterizer.cpp
+--- a/src/d3d11/d3d11_rasterizer.cpp
++++ b/src/d3d11/d3d11_rasterizer.cpp
+@@ -153,17 +153,17 @@
+   D3D11_RASTERIZER_DESC2 D3D11RasterizerState::PromoteDesc(
+     const D3D11_RASTERIZER_DESC1*  pSrcDesc) {
+     D3D11_RASTERIZER_DESC2 dstDesc;
+     dstDesc.FillMode              = pSrcDesc->FillMode;
+     dstDesc.CullMode              = pSrcDesc->CullMode;
+     dstDesc.FrontCounterClockwise = pSrcDesc->FrontCounterClockwise;
+     dstDesc.DepthBias             = pSrcDesc->DepthBias;
+     dstDesc.DepthBiasClamp        = pSrcDesc->DepthBiasClamp;
+     dstDesc.SlopeScaledDepthBias  = pSrcDesc->SlopeScaledDepthBias;
+     dstDesc.DepthClipEnable       = pSrcDesc->DepthClipEnable;
+     dstDesc.ScissorEnable         = pSrcDesc->ScissorEnable;
+     dstDesc.MultisampleEnable     = pSrcDesc->MultisampleEnable;
+     dstDesc.AntialiasedLineEnable = pSrcDesc->AntialiasedLineEnable;
+-    dstDesc.ForcedSampleCount     = 0;
++    dstDesc.ForcedSampleCount     = pSrcDesc->ForcedSampleCount;
+     dstDesc.ConservativeRaster    = D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+     return dstDesc;
+   }

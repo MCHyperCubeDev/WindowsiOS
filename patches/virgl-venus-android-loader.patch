@@ -1,0 +1,15 @@
+diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -47,7 +47,10 @@ vkr_library_load(struct vulkan_library *lib)
+    if (lib->handle)
+       return true;
+ 
+-#ifdef __APPLE__
++#if defined(__ANDROID__)
++   /* Share Neptune's AdrenoTools/Turnip loader and device namespace. */
++   lib->handle = dlopen("libwindowsvulkan.so", RTLD_NOW | RTLD_LOCAL);
++#elif defined(__APPLE__)
+    lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+       lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);

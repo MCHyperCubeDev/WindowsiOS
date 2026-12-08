@@ -8,6 +8,20 @@ This project stands on the shoulders of extraordinary open-source systems engine
 
 ## Summary of Upstream & Ecosystem Components
 
+Android's offline disk browser links NTFS-3G (`GPL-2.0-or-later`) from
+`tuxera/ntfs-3g` commit `7f0f841fc52cf719106c5c93bafe465004e36816`
+and FatFs R0.16 (ChaN's permissive notice). Unmodified library sources and the
+NTFS resize utility are retained under `android/third_party/`; Android supplies
+bounded image I/O and separate build configuration. Complete applicable notices
+are included in APK `assets/disk`. Neither a FUSE driver nor root is used.
+
+The Android UI additionally uses Material Components for Android 1.13.0 and its
+AndroidX dependencies, distributed under the Apache License 2.0. These provide
+the Material 3 theme, controls and dialogs; dependency versions are declared in
+`android/app/build.gradle` and resolved through the configured Maven mirrors.
+Upstream: <https://github.com/material-components/material-components-android>
+and <https://android.googlesource.com/platform/frameworks/support/>.
+
 | Component | Upstream Project / Authors | License | How Used in `WindowsiOS` |
 | :--- | :--- | :--- | :--- |
 | **Henge** (`HengeVM`) | [`Leviidev/Henge`](https://github.com/Leviidev/Henge) & [`Leviidev/Henge#7`](https://github.com/Leviidev/Henge/pull/7) (Levii & contributors) | `GPL-2.0-or-later` | Foundational ARM64-to-ARM64 dynamic binary translator, stage-1 software MMU foundation, block/IJC/return caches (`core/`, `host/enter.S`, `host/jit_region.c`), `/.henge` WebDAV share server (`host/share.c`), and iOS 26/27 TXM dual-mapped JIT substrate (`ios/Sources/Native/winios_jit.c`, `winios_brk.S`, `henge-jit.js`) |
@@ -16,7 +30,7 @@ This project stands on the shoulders of extraordinary open-source systems engine
 | **StikDebug / StikJIT** | [`StephenDev0/StikDebug`](https://github.com/StephenDev0/StikDebug) / `StikJIT` (BluDood / StephenDev0 & contributors) + [`jkcoxson/idevice`](https://github.com/jkcoxson/idevice) | `MPL-2.0` / `BSD-3-Clause` / `MIT` | On-device iOS 26/27 TXM debugger & JIT page-blessing protocol (`universal.js` / `ios/Sources/Resources/henge-jit.js`, `BRK #0x69` / `BRK #0xF00D` dual-mapped RX/RW regions, and `CS_DEBUGGED` ledger-exempt memory setup) |
 | **libslirp** | [`gitlab.freedesktop.org/slirp/libslirp`](https://gitlab.freedesktop.org/slirp/libslirp) / [`utmapp/libslirp`](https://github.com/utmapp/libslirp) (Danny Gasparovski, Fabrice Bellard, QEMU & libslirp contributors) | `BSD-3-Clause` | User-mode TCP/IP + DHCP + DNS NAT stack (`10.0.2.0/24`) linked via `host/net_slirp.c` (fetched & cross-compiled at build time by `scripts/build_ios_deps.sh`) |
 | **GLib / libintl / libffi / PCRE2** | GNOME GLib (`2.83.0`), `proxy-libintl`, `libffi` (`3.5.0`), `PCRE2` | `LGPL-2.1-or-later` / `MIT` / `BSD-3-Clause` | Transitive build-time static libraries required by `libslirp` on `arm64-apple-ios` (`scripts/build_ios_deps.sh`, staged into ignored `ios/deps/`) |
-| **TianoCore EDK2 (`ArmVirtQemu`)** | [`tianocore/edk2`](https://github.com/tianocore/edk2) (TianoCore / Intel / Linaro / Arm contributors) | `BSD-2-Clause-Patent` | `AARCH64` UEFI firmware image (`QEMU_EFI.fd` -> `work/code.fd` + `work/vars.fd`). **Not bundled in this repository**; fetched at provisioning time |
+| **TianoCore EDK2 (`ArmVirtQemu`)** | [`tianocore/edk2`](https://github.com/tianocore/edk2) (TianoCore / Intel / Linaro / Arm contributors) | `BSD-2-Clause-Patent` and included component notices | `AARCH64` UEFI firmware. Android bundles a RAMFB build from Debian's `2025.02-8+deb13u1` source and complete notices under `android/app/src/main/assets/firmware/`; iOS supplies firmware at provisioning time |
 | **Red Hat `virtio-win` (`NetKVM`)** | [`virtio-win/kvm-guest-drivers-windows`](https://github.com/virtio-win/kvm-guest-drivers-windows) (Red Hat, Inc. & contributors) | `BSD-3-Clause` / `GPL-2.0` | WHQL-signed Windows 11 ARM64 VirtIO Ethernet miniport driver (`NetKVM` `w11/ARM64`). **Not bundled in this repository**; fetched & injected at provisioning time |
 
 ---
@@ -127,7 +141,7 @@ When building `ios/deps/` locally:
 - **Repository:** <https://github.com/tianocore/edk2>
 - **License:** `BSD-2-Clause-Patent`
 
-`WindowsiOS` boots `AARCH64` UEFI firmware (`ArmVirtQemu` `QEMU_EFI.fd`, mapped into `pflash0` at `0x00000000` with persistent CFI01 NVRAM `pflash1` at `0x04000000`). Firmware binaries (`*.fd`) are **not** stored in this git repository; they are supplied locally in `work/code.fd` and `work/vars.fd` during provisioning.
+`WindowsiOS` uses `AARCH64` UEFI firmware (`ArmVirtQemu` `QEMU_EFI.fd`, mapped into `pflash0` at `0x00000000` with persistent CFI01 NVRAM `pflash1` at `0x04000000`). The Android APK includes firmware built from Debian EDK2 `2025.02-8+deb13u1` with `patches/edk2-armvirt-ramfb-console.patch` and the complete package copyright/license notices. See `android/app/src/main/assets/firmware/README.md` for provenance and hashes, and `copyright.txt` there for notices. Other hosts continue to supply firmware locally in `work/code.fd` and `work/vars.fd`.
 
 ```text
 SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -188,7 +202,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Copyright:** Copyright (c) Red Hat, Inc. and contributors
 - **License:** `BSD-3-Clause` (source) / WHQL-signed driver package terms (`virtio-win` ISO)
 
-During offline Windows 11 image provisioning (`scripts/provision_windows_arm64.py`), the WHQL-signed Windows 11 ARM64 `NetKVM` driver (`PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4` / transitional VirtIO Ethernet) is injected into the guest driver store via `DISM /Add-Driver`. No `virtio-win` binaries are committed to this repository.
+During offline Windows 11 image provisioning (`scripts/provision_windows_arm64.py`), the WHQL-signed Windows 11 ARM64 `NetKVM` driver (`PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4` / transitional VirtIO Ethernet) is injected into the guest driver store via `DISM /Add-Driver`.
+
+The Android APK also bundles the ARM64-only virtio-win 0.1.302-1 driver ISO
+repacked by <https://github.com/qemus/virtiso-arm>. Provenance, checksum and
+mounting behavior are documented in
+`android/app/src/main/assets/drivers/README.md`. The Red Hat binary
+redistribution license is preserved beside and inside the ISO.
 
 ---
 
@@ -198,3 +218,45 @@ The following proprietary operating system and application packages are **never*
 
 - **Microsoft Windows 11 24H2 ARM64** (`Build 26100`) — Property of Microsoft Corporation, governed by the Microsoft Software License Terms. Users supply their own official Microsoft retail ARM64 ESD/ISO (`work/downloads/Win11_24H2_ARM64_en-us.esd`).
 - **Google Antigravity (`2.31.0` Windows ARM64)** — Property of Google LLC, governed by its respective terms of service.
+
+---
+
+## 9. Android DX11 Backend
+
+The Android APK includes the native DXVK fork from <https://github.com/osy/dxvk>
+under the zlib/libpng license, AdrenoTools and linkernsbypass from
+<https://github.com/bylaws/libadrenotools> under BSD-2-Clause, and a community
+Mesa Turnip driver from <https://github.com/K11MCH1/AdrenoToolsDrivers>.
+Mesa uses component-specific licenses, primarily MIT.
+The directx-native shared-resource definitions use Apache-2.0.
+Exact revisions, archive checksum, source locations and license texts are
+included in `android/app/src/main/assets/gpu/` and in the APK's `assets/gpu/`.
+
+---
+
+## 10. Windows Desktop QEMU Runtime
+
+The Windows desktop host launches QEMU as a separate executable. Normal local
+builds use the user's installed QEMU and do not copy it into the app. The optional
+`-BundleQemu` build mode copies a pinned upstream Windows package, including its
+`COPYING`, `COPYING.LIB`, documentation and recorded package provenance.
+
+QEMU is primarily GPL-2.0 licensed, with component-specific licenses; its Windows
+runtime dependencies also retain their respective terms. Before distributing a
+portable app containing QEMU, include the corresponding license notices and
+provide the matching corresponding source under the applicable licenses.
+The package provenance JSON identifies the selected binary archive and SHA512.
+Upstream source: <https://gitlab.com/qemu-project/qemu>. Windows package:
+<https://qemu.weilnetz.de/w64/>.
+
+The optional Windows Neptune ABI probe consumes the existing generated Neptune
+DirectX-compatible declarations under Apache-2.0; it does not redistribute a
+working Neptune renderer or a guest GPU driver.
+
+## 11. Android Compose Home
+
+The Android home screen compiles `miuix-core`, `miuix-shapes`, and `miuix-ui`
+directly from the user-supplied local compose-miuix-ui checkout. These components
+are Copyright 2025–2026 compose-miuix-ui contributors and licensed under
+Apache-2.0. The original source notices and LICENSE remain in that checkout.
+The corresponding license is also packaged as `assets/ui/miuix-LICENSE.txt`.

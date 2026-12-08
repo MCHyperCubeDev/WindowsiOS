@@ -1,6 +1,9 @@
 #include "pl011.h"
 
 #include <stdio.h>
+#ifdef HV_CROSS_JIT
+#include "desktop_log.h"
+#endif
 #include <stdlib.h>
 
 /* Registers and ID values as in QEMU's hw/char/pl011.c (Arm PrimeCell PL011). */
@@ -22,6 +25,18 @@ static void default_output(void *opaque, uint8_t c) {
     (void)opaque;
     fputc(c, stdout);
     if (c == '\n') fflush(stdout);
+#ifdef HV_CROSS_JIT
+    static char line[512];
+    static unsigned length;
+    if (c == '\r') return;
+    if (c == '\n' || length == sizeof line - 1) {
+        line[length] = 0;
+        if (length) hv_desktop_log("UART", "%s", line);
+        length = 0;
+    } else {
+        line[length++] = (char)c;
+    }
+#endif
 }
 
 static uint64_t pl011_read(void *opaque, uint64_t off, unsigned size) {

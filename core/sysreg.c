@@ -1,6 +1,9 @@
 #include "sysreg.h"
 
-#include <mach/mach_time.h>
+#include "platform.h"
+#if defined(__ANDROID__)
+#include "android_cpu.h"
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -22,16 +25,23 @@
 #define ID_AA64MMFR1 0x0000000000111000ull /* HPDS, LOR, PAN */
 #define ID_AA64DFR0  0x0000000000000006ull /* Armv8 debug, no PMU */
 #define MIDR         0x414fd0b1ull         /* ARM Cortex-A76 r4p1: recognized by Windows 11 ARM64 ntoskrnl */
-#define CTR_EL0      0x9444c004ull         /* 64-byte lines, PIPT I-cache, IDC */
 #define CLIDR        0x0a200023ull         /* L1 split, L2 unified */
-#define CNTFRQ       24000000ull
 
 static uint64_t counter(void) {
-    return mach_absolute_time(); /* 24 MHz on Apple silicon */
+    return hv_host_counter();
 }
 
 uint64_t hv_counter(void) {
     return counter();
+}
+
+static uint64_t guest_counter(HvCpu *cpu) {
+#ifdef __ANDROID__
+    return counter() - cpu->m->counter_bias;
+#else
+    (void)cpu;
+    return counter();
+#endif
 }
 
 static int undefined(HvCpu *cpu, uint64_t pc) {
@@ -70,7 +80,6 @@ static int el0_allowed(HvCpu *cpu, uint32_t reg, int write) {
 
 /* Returns 0 and sets *v, or -1 if the register does not exist. */
 static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
-    uint64_t now = counter();
     HvMachine *m = cpu->m;
     switch (reg) {
     case R(3, 3, 4, 2, 0): *v = cpu->nzcv & 0xf0000000; return 0;
@@ -82,8 +91,20 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 3, 4, 2, 5): *v = cpu->pstate_extra & (1u << 24); return 0; /* DIT */
     case R(3, 3, 4, 2, 6): *v = cpu->pstate_extra & (1u << 12); return 0; /* SSBS */
     /* FPCR/FPSR live in the host registers while the guest runs (hv_fp_enter). */
-    case R(3, 3, 4, 4, 0): __asm__ volatile("mrs %0, fpcr" : "=r"(*v)); return 0;
-    case R(3, 3, 4, 4, 1): __asm__ volatile("mrs %0, fpsr" : "=r"(*v)); return 0;
+    case R(3, 3, 4, 4, 0):
+#if defined(__aarch64__)
+        __asm__ volatile("mrs %0, fpcr" : "=r"(*v));
+#else
+        *v = cpu->fpcr;
+#endif
+        return 0;
+    case R(3, 3, 4, 4, 1):
+#if defined(__aarch64__)
+        __asm__ volatile("mrs %0, fpsr" : "=r"(*v));
+#else
+        *v = cpu->fpsr;
+#endif
+        return 0;
     case R(3, 0, 4, 1, 0): *v = cpu->spsel ? cpu->sp_el0 : cpu->sp; return 0; /* SP_EL0 */
     case R(3, 0, 4, 0, 0): *v = cpu->spsr_el1; return 0;
     case R(3, 0, 4, 0, 1): *v = cpu->elr_el1; return 0;
@@ -119,11 +140,23 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 0, 0, 6): *v = 0; return 0;                             /* REVIDR */
     case R(3, 0, 0, 4, 0): *v = ID_AA64PFR0; return 0;
     case R(3, 0, 0, 5, 0): *v = ID_AA64DFR0; return 0;
-    case R(3, 0, 0, 6, 0): *v = ID_AA64ISAR0; return 0;
-    case R(3, 0, 0, 6, 1): *v = ID_AA64ISAR1; return 0;
+    case R(3, 0, 0, 6, 0):
+#if defined(__ANDROID__)
+        *v = hv_android_isar0();
+#else
+        *v = ID_AA64ISAR0;
+#endif
+        return 0;
+    case R(3, 0, 0, 6, 1):
+#if defined(__ANDROID__)
+        *v = hv_android_isar1();
+#else
+        *v = ID_AA64ISAR1;
+#endif
+        return 0;
     case R(3, 0, 0, 7, 0): *v = ID_AA64MMFR0; return 0;
     case R(3, 0, 0, 7, 1): *v = ID_AA64MMFR1; return 0;
-    case R(3, 3, 0, 0, 1): *v = CTR_EL0; return 0;
+    case R(3, 3, 0, 0, 1): *v = HV_GUEST_CTR; return 0;
     case R(3, 3, 0, 0, 7): *v = 4; return 0;                             /* DCZID: 64-byte DC ZVA */
     case R(3, 1, 0, 0, 1): *v = CLIDR; return 0;
     case R(3, 1, 0, 0, 7): *v = 0; return 0;                             /* AIDR */
@@ -132,18 +165,46 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
         return 0;
 
     /* Generic timer */
-    case R(3, 3, 14, 0, 0): *v = CNTFRQ; return 0;
-    case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): *v = now; return 0;
-    case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): *v = now - cpu->cntvoff; return 0;
-    case R(3, 3, 14, 2, 0): *v = (uint32_t)(cpu->cntp_cval - now); return 0;
-    case R(3, 3, 14, 2, 1): *v = timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, now); return 0;
+    case R(3, 3, 14, 0, 0): *v = HV_GUEST_CNTFRQ; return 0;
+    case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): {
+        uint64_t now = guest_counter(cpu);
+        *v = now;
+        return 0;
+    }
+    case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): {
+        uint64_t now = guest_counter(cpu);
+        *v = now - cpu->cntvoff;
+        return 0;
+    }
+    case R(3, 3, 14, 2, 0): {
+        uint64_t now = guest_counter(cpu);
+        *v = (uint32_t)(cpu->cntp_cval - now);
+        return 0;
+    }
+    case R(3, 3, 14, 2, 1): {
+        uint64_t now = guest_counter(cpu);
+        *v = timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, now);
+        return 0;
+    }
     case R(3, 3, 14, 2, 2): *v = cpu->cntp_cval; return 0;
-    case R(3, 3, 14, 3, 0): *v = (uint32_t)(cpu->cntv_cval - (now - cpu->cntvoff)); return 0;
-    case R(3, 3, 14, 3, 1): *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, now - cpu->cntvoff); return 0;
+    case R(3, 3, 14, 3, 0): {
+        uint64_t now = guest_counter(cpu);
+        *v = (uint32_t)(cpu->cntv_cval - (now - cpu->cntvoff));
+        return 0;
+    }
+    case R(3, 3, 14, 3, 1): {
+        uint64_t now = guest_counter(cpu);
+        *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, now - cpu->cntvoff);
+        return 0;
+    }
     case R(3, 3, 14, 3, 2): *v = cpu->cntv_cval; return 0;
 
     /* PMU cycle counter: Windows 11 24H2 ntoskrnl calibrates against PMCCNTR_EL0 at boot. */
-    case R(3, 3, 9, 13, 0): *v = now * 128ull; return 0;                 /* ~3.072 GHz from 24 MHz counter */
+    case R(3, 3, 9, 13, 0): {
+        uint64_t now = guest_counter(cpu);
+        *v = now * 128ull;
+        return 0;
+    }
     }
     /* GIC CPU interface (ICC_*_EL1): CRn 12, CRm 8..12, and ICC_PMR_EL1. */
     if (reg == R(3, 0, 4, 6, 0) || ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 12 && ((reg >> 3) & 15) >= 8)) {
@@ -186,8 +247,22 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     case R(3, 0, 4, 2, 4): cpu->pstate_extra = (cpu->pstate_extra & ~(1ull << 23)) | (v & (1u << 23)); return 0;
     case R(3, 3, 4, 2, 5): cpu->pstate_extra = (cpu->pstate_extra & ~(1ull << 24)) | (v & (1u << 24)); return 0;
     case R(3, 3, 4, 2, 6): cpu->pstate_extra = (cpu->pstate_extra & ~(1ull << 12)) | (v & (1u << 12)); return 0;
-    case R(3, 3, 4, 4, 0): v &= 0x07ff9f00; __asm__ volatile("msr fpcr, %0" ::"r"(v)); return 0;
-    case R(3, 3, 4, 4, 1): v &= 0xf800009f; __asm__ volatile("msr fpsr, %0" ::"r"(v)); return 0;
+    case R(3, 3, 4, 4, 0):
+        v &= 0x07ff9f00;
+#if defined(__aarch64__)
+        __asm__ volatile("msr fpcr, %0" ::"r"(v));
+#else
+        cpu->fpcr = v;
+#endif
+        return 0;
+    case R(3, 3, 4, 4, 1):
+        v &= 0xf800009f;
+#if defined(__aarch64__)
+        __asm__ volatile("msr fpsr, %0" ::"r"(v));
+#else
+        cpu->fpsr = v;
+#endif
+        return 0;
     case R(3, 0, 4, 1, 0):
         if (!cpu->spsel) return -1; /* SP_EL0 is not accessible as a sysreg while it is the SP */
         cpu->sp_el0 = v;
@@ -197,7 +272,13 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     case R(3, 0, 1, 0, 0): { /* SCTLR: xnu flips the PAC enables (EnIA/IB/DA/DB) on every process switch */
         uint64_t changed = cpu->sctlr_el1 ^ v;
         cpu->sctlr_el1 = v;
-        if (changed & (1u | 1u << 19 | 1u << 24 | 1u << 25)) { /* M, WXN, E0E, EE: what translations depend on */
+        uint64_t translation_bits = 1u | 1u << 19 | 1u << 24 | 1u << 25; /* M, WXN, E0E, EE */
+#ifdef __ANDROID__
+        /* Alignment variants share the low-flags IJC/return tables. Changing
+           A/SA/SA0 must retire their tags before any new variant is cached. */
+        translation_bits |= 1u << 1 | 1u << 3 | 1u << 4;
+#endif
+        if (changed & translation_bits) {
             hv_tlb_flush(cpu);
             __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED); /* the block's chained exit must not follow the old mapping */
         }
@@ -255,10 +336,10 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     case R(3, 0, 14, 1, 0): cpu->cntkctl_el1 = v; cpu->el0_cnt = (uint32_t)(v & 3); return 0;
     case R(2, 0, 0, 2, 2): cpu->mdscr_el1 = v; return 0;
     case R(3, 2, 0, 0, 0): cpu->csselr_el1 = v & 0xf; return 0;
-    case R(3, 3, 14, 2, 0): cpu->cntp_cval = counter() + (uint64_t)(int64_t)(int32_t)v; break;
+    case R(3, 3, 14, 2, 0): cpu->cntp_cval = guest_counter(cpu) + (uint64_t)(int64_t)(int32_t)v; break;
     case R(3, 3, 14, 2, 1): cpu->cntp_ctl = v & 3; break;
     case R(3, 3, 14, 2, 2): cpu->cntp_cval = v; break;
-    case R(3, 3, 14, 3, 0): cpu->cntv_cval = counter() - cpu->cntvoff + (uint64_t)(int64_t)(int32_t)v; break;
+    case R(3, 3, 14, 3, 0): cpu->cntv_cval = guest_counter(cpu) - cpu->cntvoff + (uint64_t)(int64_t)(int32_t)v; break;
     case R(3, 3, 14, 3, 1): cpu->cntv_ctl = v & 3; break;
     case R(3, 3, 14, 3, 2): cpu->cntv_cval = v; break;
     default: goto other;
@@ -328,6 +409,10 @@ static void irq_check(HvCpu *cpu) {
 }
 
 int hv_sysreg_msr(HvCpu *cpu, uint32_t insn, uint64_t pc) {
+    if (insn == 0xd500401fu) { /* CFINV is unprivileged, despite its PSTATE encoding. */
+        cpu->nzcv ^= 1ull << 29;
+        return 0;
+    }
     if (((insn >> 19) & 3) == 0) { /* MSR (immediate) to a PSTATE field */
         uint32_t op1 = (insn >> 16) & 7, op2 = (insn >> 5) & 7, imm = (insn >> 8) & 0xf;
         uint32_t field = op1 << 3 | op2;
@@ -405,7 +490,8 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_asid(cpu, va, all_asids ? -1 : tasid);
     } else if (by_asid) {
-        hv_tlb_flush_user(cpu);
+        uint64_t ttbr = (cpu->tcr_el1 & (1ull << 22)) ? cpu->ttbr1_el1 : cpu->ttbr0_el1;
+        if (tlbi_asid(cpu, ttbr) == tasid) hv_tlb_flush_user(cpu);
         hv_tlb_stash_drop(cpu, tasid);
         hv_tlb_flush_kernel(cpu);
         hv_ijc_reset(cpu, 1);
@@ -504,7 +590,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                     uint64_t pva = va + (p << HV_TLB_PAGE_BITS);
                     int r = 0;
                     for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid)) == 0; t++)
-                        for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                        for (int s = 0; s < 64; s++) hv_host_relax();
                     done = r == 1;
                     if (r < 0) why = 3;
                 }
@@ -512,8 +598,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 if (m->stats_interval) m->stats.posted_kind[why]++;
                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
             }
-            for (int i = 0; i < m->ncpus; i++)
-                if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);
+            hv_cpu_sync_all(cpu, seq);
         }
         return 0;
     }

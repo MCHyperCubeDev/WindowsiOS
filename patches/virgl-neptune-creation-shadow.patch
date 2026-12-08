@@ -1,0 +1,3747 @@
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -5,6 +5,7 @@
+ 
+ #include "npt_context.h"
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -20,6 +21,7 @@
+ #include "npt_feedback.h"
+ #include "npt_heap12.h"
+ #include "npt_hostmem.h"
++#include "npt_library.h"
+ #include "npt_overrides.h"
+ #include "npt_profile.h"
+ #include "npt_queue.h"
+@@ -150,6 +152,7 @@
+    d->id3d11device5_dispatch_overrides = &npt_id3d11device5_overrides;
+    d->id3d11fence_dispatch_overrides = &npt_id3d11fence_overrides;
+    d->id3d12device_dispatch_overrides = &npt_id3d12device_overrides;
++   d->id3d12resource_dispatch_overrides = &npt_id3d12resource_overrides;
+    d->id3d12device2_dispatch_overrides = &npt_id3d12device2_overrides;
+    d->id3d11devicecontext_dispatch_overrides = &npt_query_dc_overrides;
+    d->id3d11devicecontext4_dispatch_overrides = &npt_fence_dc4_overrides;
+@@ -174,6 +177,11 @@
+    void *identity;
+    uint32_t regs;
+    struct npt_async_create *pending;
++   bool has_creation;
++   bool creation_attempted;
++   struct npt_creation_record creation;
++   D3D11_BUFFER_DESC buffer11_desc;
++   D3D11_TEXTURE2D_DESC texture2d11_desc;
+ };
+ 
+ /* Every id registered for one host object, keyed by its IUnknown.  The
+@@ -380,6 +388,604 @@
+    else
+       npt_object_insert_locked(ctx, id, obj, identity, type);
+    mtx_unlock(&ctx->object_mutex);
++}
++
++void
++npt_context_record_creation(struct npt_context *ctx, uint64_t id,
++                             void *obj, npt_object_type type, uint32_t kind,
++                             void *parent, const GUID *iid,
++                             uint64_t argument, uint32_t flags)
++{
++   if (!id || !obj || !iid)
++      return;
++   npt_context_register_object(ctx, id, obj, type);
++   mtx_lock(&ctx->object_mutex);
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
++   struct npt_object *e = entry ? entry->data : NULL;
++   if (!e || e->host_ptr != obj || e->type != type || e->creation_attempted) {
++      if (e) e->has_creation = false;
++      mtx_unlock(&ctx->object_mutex);
++      return;
++   }
++   e->creation_attempted = true;
++   uint64_t parent_id = 0;
++   uint32_t matches = 0;
++   if (parent) {
++      hash_table_foreach(ctx->object_table, pentry) {
++         struct npt_object *p = pentry->data;
++         if (p->host_ptr == parent && p->has_creation &&
++             (p->creation.kind == NPT_CREATION_DEVICE12_DEFAULT ||
++              p->creation.kind == NPT_CREATION_DEVICE11_DEFAULT ||
++              (kind == NPT_CREATION_RENDER_TARGET11 &&
++               p->creation.kind == NPT_CREATION_TEXTURE2D11))) {
++            parent_id = p->id;
++            matches++;
++         }
++      }
++      if (matches != 1) {
++         mtx_unlock(&ctx->object_mutex);
++         return;
++      }
++   }
++   e->creation = (struct npt_creation_record) {
++      .id = id, .parent_id = parent_id, .kind = kind,
++      .object_type = (uint32_t)type, .argument = argument, .flags = flags,
++   };
++   e->creation.iid[0] = iid->Data1;
++   e->creation.iid[1] = iid->Data1 >> 8;
++   e->creation.iid[2] = iid->Data1 >> 16;
++   e->creation.iid[3] = iid->Data1 >> 24;
++   e->creation.iid[4] = iid->Data2;
++   e->creation.iid[5] = iid->Data2 >> 8;
++   e->creation.iid[6] = iid->Data3;
++   e->creation.iid[7] = iid->Data3 >> 8;
++   memcpy(e->creation.iid + 8, iid->Data4, 8);
++   e->has_creation = true;
++   mtx_unlock(&ctx->object_mutex);
++}
++
++static void
++npt_buffer_description(uint64_t size, D3D12_RESOURCE_DESC *desc)
++{
++   *desc = (D3D12_RESOURCE_DESC) {
++      .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size,
++      .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
++      .SampleDesc = { .Count = 1 }, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++   };
++}
++
++void
++npt_context_invalidate_creation(struct npt_context *ctx, void *obj)
++{
++   void *identity = npt_object_identity_of(obj);
++   mtx_lock(&ctx->object_mutex);
++   hash_table_foreach(ctx->object_table, entry) {
++      struct npt_object *object = entry->data;
++      if (object->host_ptr == obj || object->identity == identity)
++         object->has_creation = false;
++   }
++   mtx_unlock(&ctx->object_mutex);
++}
++
++void
++npt_context_record_buffer(struct npt_context *ctx, uint64_t id, void *obj,
++                           void *parent, const GUID *iid,
++                           const D3D12_HEAP_PROPERTIES *heap,
++                           D3D12_HEAP_FLAGS flags,
++                           const D3D12_RESOURCE_DESC *desc,
++                           D3D12_RESOURCE_STATES state,
++                           const D3D12_CLEAR_VALUE *clear)
++{
++   if (!heap || !desc || !iid || flags || clear || !desc->Width ||
++       desc->Width > NPT_CREATION_MAX_PAYLOAD ||
++       memcmp(iid, &NPT_IID_ID3D12Resource, sizeof(*iid)) ||
++       (heap->Type != D3D12_HEAP_TYPE_UPLOAD && heap->Type != D3D12_HEAP_TYPE_READBACK) ||
++       heap->CPUPageProperty || heap->MemoryPoolPreference ||
++       heap->CreationNodeMask != 1 || heap->VisibleNodeMask != 1 ||
++       desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc->Alignment ||
++       desc->Height != 1 || desc->DepthOrArraySize != 1 || desc->MipLevels != 1 ||
++       desc->Format || desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality ||
++       desc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR || desc->Flags ||
++       state != (heap->Type == D3D12_HEAP_TYPE_UPLOAD ?
++                 D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST))
++      return;
++   npt_context_record_creation(ctx, id, obj, NPT_OBJECT_TYPE_ID3D12RESOURCE,
++      NPT_CREATION_BUFFER12, parent, iid, desc->Width, heap->Type);
++}
++
++static int
++npt_buffer_transfer(void *object, uint8_t *bytes, uint32_t size, bool restore)
++{
++   PFN_ID3D12Resource_Map map = NPT_COM_VTBL_FUNC(PFN_ID3D12Resource_Map,
++      npt_com_vtable(object), NPT_VTBL_ID3D12Resource_Map);
++   PFN_ID3D12Resource_Unmap unmap = NPT_COM_VTBL_FUNC(PFN_ID3D12Resource_Unmap,
++      npt_com_vtable(object), NPT_VTBL_ID3D12Resource_Unmap);
++   if (!map || !unmap) return ENOSYS;
++   D3D12_RANGE read_range = { .Begin = 0, .End = restore ? 0 : size };
++   void *mapped = NULL;
++   HRESULT result = map(object, 0, &read_range, &mapped);
++   if (NPT_FAILED(result)) return EIO;
++   if (mapped) {
++      if (restore) memcpy(mapped, bytes, size);
++      else memcpy(bytes, mapped, size);
++   }
++   D3D12_RANGE written = { .Begin = 0, .End = restore && mapped ? size : 0 };
++   unmap(object, 0, &written);
++   return mapped ? 0 : EIO;
++}
++
++static int npt_creation_validate_renderer(const struct npt_creation_record *);
++static bool npt_context_creation_background_idle(const struct npt_context *);
++
++#include "npt_checkpoint_d3d11.h"
++#include "npt_checkpoint_pipeline11.h"
++
++int
++npt_context_export_creations(struct npt_context *ctx, FILE *file, uint64_t tag)
++{
++   if (!ctx || !file || !tag || !ctx->object_table || !ctx->identity_table)
++      return EINVAL;
++   if (atomic_load_explicit(&ctx->archive_unsafe, memory_order_acquire))
++      return ENOTSUP;
++   /* This subset never permits a live background actor, even if the caller
++    * claims to have drained it. The serialized owner also excludes external
++    * COM calls and the proxy fence socket for the entire capture. */
++   if (!npt_context_creations_quiescent(ctx)) return EBUSY;
++   struct npt_creation_record *records =
++      calloc(NPT_CREATION_MAX_RECORDS, sizeof(*records));
++   if (!records) return ENOMEM;
++   uint32_t count = 0;
++   int err = 0;
++   mtx_lock(&ctx->object_mutex);
++   if (!npt_context_creation_background_idle(ctx)) err = EBUSY;
++   hash_table_foreach(ctx->object_table, entry) {
++      if (err) break;
++      struct npt_object *e = entry->data;
++      if (!e->has_creation || !e->host_ptr || e->pending || e->regs != 1 ||
++          (uint32_t)e->type != e->creation.object_type) {
++         err = ENOTSUP;
++         break;
++      }
++      if (count == NPT_CREATION_MAX_RECORDS) { err = E2BIG; break; }
++      records[count] = e->creation;
++      /* Export owns its copies; live shader bytecode survives failed exports. */
++      records[count].payload = NULL;
++      records[count].payload_size = 0;
++      /* The recorded fence InitialValue is not the checkpoint state. Validate
++       * its shape/flags now, and the actual completed value after querying. */
++      if (e->creation.kind == NPT_CREATION_FENCE12)
++         records[count].argument = 0;
++      err = npt_creation_validate_renderer(&records[count]);
++      if (err) break;
++      if (e->creation.kind == NPT_CREATION_VERTEX_SHADER11 ||
++          e->creation.kind == NPT_CREATION_PIXEL_SHADER11) {
++         uint64_t total = e->creation.payload_size;
++         for (uint32_t index = 0; index < count; index++) total += records[index].payload_size;
++         if (total > NPT_CREATION_MAX_TOTAL_PAYLOAD) { err = E2BIG; break; }
++         records[count].payload = malloc(e->creation.payload_size);
++         if (!records[count].payload) { err = ENOMEM; break; }
++         records[count].payload_size = e->creation.payload_size;
++         memcpy(records[count].payload, e->creation.payload, e->creation.payload_size);
++      }
++      if (e->creation.kind == NPT_CREATION_CONTEXT11_IMMEDIATE) {
++         records[count].payload_size = NPT_CREATION_CONTEXT11_STATE_SIZE;
++         records[count].payload = calloc(1, records[count].payload_size);
++         if (!records[count].payload) { err = ENOMEM; break; }
++         err = npt_pipeline11_capture(ctx, e->host_ptr, records[count].payload);
++         if (err) break;
++      }
++      if (e->creation.kind == NPT_CREATION_FENCE12) {
++         /* Pin the registered pointer with object_mutex through the actual COM
++          * query: no unlocked borrowed pointer and no feedback/poller cache.
++          * Keep the original creation metadata; only the archive copy becomes
++          * a checkpoint value passed as InitialValue during replay. */
++         PFN_ID3D12Fence_GetCompletedValue get = NPT_COM_VTBL_FUNC(
++            PFN_ID3D12Fence_GetCompletedValue, npt_com_vtable(e->host_ptr),
++            NPT_VTBL_ID3D12Fence_GetCompletedValue);
++         if (!get) { err = ENOSYS; break; }
++         uint64_t value = get(e->host_ptr);
++         if (value == UINT64_MAX) { err = EIO; break; }
++         records[count].argument = value;
++      }
++      if (e->creation.kind == NPT_CREATION_BUFFER12) {
++         uint64_t total = records[count].argument;
++         for (uint32_t index = 0; index < count; index++) total += records[index].payload_size;
++         if (total > NPT_CREATION_MAX_TOTAL_PAYLOAD) { err = E2BIG; break; }
++         records[count].payload_size = (uint32_t)records[count].argument;
++         records[count].payload = malloc(records[count].payload_size);
++         if (!records[count].payload) { err = ENOMEM; break; }
++         err = npt_buffer_transfer(e->host_ptr, records[count].payload,
++                                   records[count].payload_size, false);
++         if (err) break;
++      }
++      if (e->creation.kind == NPT_CREATION_BUFFER11) {
++         uint64_t size = e->buffer11_desc.ByteWidth + NPT_CREATION_BUFFER11_DESC_SIZE;
++         uint64_t total = size;
++         for (uint32_t index = 0; index < count; index++) total += records[index].payload_size;
++         if (total > NPT_CREATION_MAX_TOTAL_PAYLOAD) { err = E2BIG; break; }
++         records[count].payload = calloc(1, size);
++         if (!records[count].payload) { err = ENOMEM; break; }
++         records[count].payload_size = size;
++         npt_buffer11_encode(records[count].payload, &e->buffer11_desc);
++         err = npt_buffer11_capture(e->host_ptr, records[count].payload +
++                                      NPT_CREATION_BUFFER11_DESC_SIZE, &e->buffer11_desc);
++         if (err) break;
++      }
++      if (e->creation.kind == NPT_CREATION_TEXTURE2D11) {
++         uint64_t size = e->creation.argument + NPT_CREATION_TEXTURE2D11_DESC_SIZE;
++         uint64_t total = size;
++         for (uint32_t index = 0; index < count; index++) total += records[index].payload_size;
++         if (total > NPT_CREATION_MAX_TOTAL_PAYLOAD) { err = E2BIG; break; }
++         records[count].payload = calloc(1, size);
++         if (!records[count].payload) { err = ENOMEM; break; }
++         records[count].payload_size = size;
++         npt_texture2d11_encode(records[count].payload, &e->texture2d11_desc);
++         err = npt_texture2d11_capture(e->host_ptr,
++            records[count].payload + NPT_CREATION_TEXTURE2D11_DESC_SIZE, &e->texture2d11_desc);
++         if (err) break;
++      }
++      count++;
++   }
++   mtx_unlock(&ctx->object_mutex);
++   /* Parents before children; contexts bind other objects, so restore last. */
++   for (uint32_t i = 0; i < count; i++) {
++      uint32_t pick = count;
++      for (uint32_t j = i; j < count; j++) {
++         bool parent_ready = !records[j].parent_id;
++         for (uint32_t k = 0; k < i && !parent_ready; k++)
++            parent_ready = records[k].id == records[j].parent_id;
++         if (!parent_ready) continue;
++         if (pick == count || (records[pick].kind == NPT_CREATION_CONTEXT11_IMMEDIATE &&
++                               records[j].kind != NPT_CREATION_CONTEXT11_IMMEDIATE)) pick = j;
++      }
++      if (pick == count) { err = EINVAL; break; }
++      struct npt_creation_record tmp = records[i];
++      records[i] = records[pick]; records[pick] = tmp;
++   }
++   if (!err) err = npt_creation_write(file, tag, records, count);
++   npt_creation_free(records, NPT_CREATION_MAX_RECORDS);
++   return err;
++}
++
++/* Decode the archive's canonical bytes, independent of host GUID layout. */
++static GUID
++npt_creation_guid(const uint8_t *p)
++{
++   GUID iid = {0};
++   iid.Data1 = (uint32_t)p[0] | (uint32_t)p[1] << 8 |
++               (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++   iid.Data2 = (uint16_t)p[4] | (uint16_t)p[5] << 8;
++   iid.Data3 = (uint16_t)p[6] | (uint16_t)p[7] << 8;
++   memcpy(iid.Data4, p + 8, 8);
++   return iid;
++}
++
++static int
++npt_creation_validate_renderer(const struct npt_creation_record *r)
++{
++   const GUID iid = npt_creation_guid(r->iid);
++   const npt_object_type type = npt_object_type_from_iid(&iid);
++   /* Unknown GUIDs resolve to IUnknown in the protocol helper. Never accept
++    * that fallback, a base interface, or a type from another Create family. */
++   if (type == NPT_OBJECT_TYPE_IUNKNOWN || (uint32_t)type != r->object_type)
++      return ENOTSUP;
++   switch (r->kind) {
++   case NPT_CREATION_FACTORY1:
++      return !r->parent_id && !r->argument && !r->flags &&
++         npt_object_type_has_ancestor(type, NPT_OBJECT_TYPE_IDXGIFACTORY) ? 0 : ENOTSUP;
++   case NPT_CREATION_DEVICE12_DEFAULT:
++      return !r->parent_id && !r->flags && r->argument <= UINT32_MAX &&
++         npt_object_type_has_ancestor(type, NPT_OBJECT_TYPE_ID3D12DEVICE) ? 0 : ENOTSUP;
++   case NPT_CREATION_DEVICE11_DEFAULT:
++      return !r->parent_id && !(r->flags & ~D3D11_CREATE_DEVICE_BGRA_SUPPORT) &&
++         (r->argument == D3D_FEATURE_LEVEL_11_0 || r->argument == D3D_FEATURE_LEVEL_11_1) &&
++         type == NPT_OBJECT_TYPE_ID3D11DEVICE ? 0 : ENOTSUP;
++   case NPT_CREATION_CONTEXT11_IMMEDIATE:
++      return r->parent_id && !r->argument && !r->flags &&
++         type == NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT ? 0 : ENOTSUP;
++   case NPT_CREATION_VERTEX_SHADER11:
++   case NPT_CREATION_PIXEL_SHADER11:
++      return r->parent_id && !r->flags && r->argument >= 32 &&
++         r->argument <= NPT_CREATION_MAX_PAYLOAD &&
++         type == (r->kind == NPT_CREATION_VERTEX_SHADER11 ?
++            NPT_OBJECT_TYPE_ID3D11VERTEXSHADER : NPT_OBJECT_TYPE_ID3D11PIXELSHADER) ? 0 : ENOTSUP;
++   case NPT_CREATION_RENDER_TARGET11:
++      return r->parent_id && !r->flags && !r->argument &&
++         type == NPT_OBJECT_TYPE_ID3D11RENDERTARGETVIEW ? 0 : ENOTSUP;
++   case NPT_CREATION_BUFFER11:
++      /* Export constructs the descriptor/data payload after this shape check;
++       * archive read/replay validates its complete canonical descriptor. */
++      return r->parent_id && !r->flags && r->argument &&
++         r->argument <= NPT_CREATION_MAX_PAYLOAD - NPT_CREATION_BUFFER11_DESC_SIZE &&
++         type == NPT_OBJECT_TYPE_ID3D11BUFFER ? 0 : ENOTSUP;
++   case NPT_CREATION_TEXTURE2D11:
++      return r->parent_id && !r->flags && r->argument &&
++         r->argument <= NPT_CREATION_MAX_PAYLOAD - NPT_CREATION_TEXTURE2D11_DESC_SIZE &&
++         type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D ? 0 : ENOTSUP;
++   case NPT_CREATION_BUFFER12:
++      return r->parent_id && r->argument && r->argument <= NPT_CREATION_MAX_PAYLOAD &&
++         (r->flags == D3D12_HEAP_TYPE_UPLOAD || r->flags == D3D12_HEAP_TYPE_READBACK) &&
++         type == NPT_OBJECT_TYPE_ID3D12RESOURCE &&
++         !memcmp(&iid, &NPT_IID_ID3D12Resource, sizeof(iid)) ? 0 : ENOTSUP;
++   case NPT_CREATION_FENCE12:
++      /* Shared/cross-adapter/non-monitored fences may have actors outside
++       * this context. Only private flags=0 fences belong to this subset. */
++      return r->parent_id && !r->flags && r->argument != UINT64_MAX &&
++         npt_object_type_has_ancestor(type, NPT_OBJECT_TYPE_ID3D12FENCE) ? 0 : ENOTSUP;
++   default:
++      return ENOTSUP;
++   }
++}
++
++static void npt_context_unregister_locked(struct npt_context *, struct hash_entry *);
++
++/* The import holds object_mutex throughout replay; all other context activity
++ * must have been stopped by the caller (the archive is not a GPU snapshot). */
++static int
++npt_context_replay_create(const struct npt_creation_record *r, void *parent,
++                          void **object, void *cookie)
++{
++   struct npt_context *ctx = cookie;
++   struct npt_d3d_library *lib = npt_renderer_get_library();
++   const GUID iid = npt_creation_guid(r->iid);
++   HRESULT hr;
++   if (_mesa_hash_table_search(ctx->object_table, &r->id))
++      return EEXIST;
++   switch (r->kind) {
++   case NPT_CREATION_FACTORY1:
++      if (!lib || !lib->pfn_CreateDXGIFactory1) return ENOSYS;
++      hr = lib->pfn_CreateDXGIFactory1(&iid, object);
++      break;
++   case NPT_CREATION_DEVICE12_DEFAULT:
++      if (!lib || !lib->pfn_D3D12CreateDevice) return ENOSYS;
++      hr = lib->pfn_D3D12CreateDevice(NULL, (D3D_FEATURE_LEVEL)r->argument,
++                                      &iid, object);
++      break;
++   case NPT_CREATION_DEVICE11_DEFAULT: {
++      if (!lib || !lib->pfn_D3D11CreateDevice) return ENOSYS;
++      D3D_FEATURE_LEVEL level = r->argument, chosen = 0;
++      hr = lib->pfn_D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, 0,
++         r->flags, &level, 1, 7, (ID3D11Device **)object, &chosen, NULL);
++      if (NPT_SUCCEEDED(hr) && chosen != level) return ENOTSUP;
++      break;
++   }
++   case NPT_CREATION_CONTEXT11_IMMEDIATE: {
++      PFN_ID3D11Device_GetImmediateContext get = parent ? NPT_COM_VTBL_FUNC(
++         PFN_ID3D11Device_GetImmediateContext, npt_com_vtable(parent),
++         NPT_VTBL_ID3D11Device_GetImmediateContext) : NULL;
++      if (!get) return ENOSYS;
++      get(parent, (ID3D11DeviceContext **)object);
++      hr = NPT_S_OK;
++      if (*object && r->payload_size) {
++         int err = npt_pipeline11_restore(ctx, *object, r->payload);
++         if (err) return err;
++      }
++      break;
++   }
++   case NPT_CREATION_VERTEX_SHADER11: {
++      PFN_ID3D11Device_CreateVertexShader create = parent ? NPT_COM_VTBL_FUNC(
++         PFN_ID3D11Device_CreateVertexShader, npt_com_vtable(parent),
++         NPT_VTBL_ID3D11Device_CreateVertexShader) : NULL;
++      if (!create) return ENOSYS;
++      hr = create(parent, r->payload, r->payload_size, NULL, (ID3D11VertexShader **)object);
++      break;
++   }
++   case NPT_CREATION_PIXEL_SHADER11: {
++      PFN_ID3D11Device_CreatePixelShader create = parent ? NPT_COM_VTBL_FUNC(
++         PFN_ID3D11Device_CreatePixelShader, npt_com_vtable(parent),
++         NPT_VTBL_ID3D11Device_CreatePixelShader) : NULL;
++      if (!create) return ENOSYS;
++      hr = create(parent, r->payload, r->payload_size, NULL, (ID3D11PixelShader **)object);
++      break;
++   }
++   case NPT_CREATION_RENDER_TARGET11: {
++      PFN_ID3D11DeviceChild_GetDevice get = parent ? NPT_COM_VTBL_FUNC(
++         PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(parent),
++         NPT_VTBL_ID3D11DeviceChild_GetDevice) : NULL;
++      if (!get) return ENOSYS;
++      ID3D11Device *device = NULL;
++      get(parent, &device);
++      if (!device) return EIO;
++      PFN_ID3D11Device_CreateRenderTargetView create = NPT_COM_VTBL_FUNC(
++         PFN_ID3D11Device_CreateRenderTargetView, npt_com_vtable(device),
++         NPT_VTBL_ID3D11Device_CreateRenderTargetView);
++      hr = create ? create(device, parent, NULL, (ID3D11RenderTargetView **)object) : NPT_E_FAIL;
++      npt_com_release(device);
++      break;
++   }
++   case NPT_CREATION_BUFFER11: {
++      PFN_ID3D11Device_CreateBuffer create = parent ? NPT_COM_VTBL_FUNC(
++         PFN_ID3D11Device_CreateBuffer, npt_com_vtable(parent),
++         NPT_VTBL_ID3D11Device_CreateBuffer) : NULL;
++      if (!create) return ENOSYS;
++      D3D11_BUFFER_DESC desc;
++      npt_buffer11_decode(r->payload, &desc);
++      D3D11_SUBRESOURCE_DATA data = { .pSysMem = r->payload + NPT_CREATION_BUFFER11_DESC_SIZE };
++      hr = create(parent, &desc, &data, (ID3D11Buffer **)object);
++      break;
++   }
++   case NPT_CREATION_TEXTURE2D11: {
++      PFN_ID3D11Device_CreateTexture2D create = parent ? NPT_COM_VTBL_FUNC(
++         PFN_ID3D11Device_CreateTexture2D, npt_com_vtable(parent),
++         NPT_VTBL_ID3D11Device_CreateTexture2D) : NULL;
++      if (!create) return ENOSYS;
++      D3D11_TEXTURE2D_DESC desc;
++      npt_texture2d11_decode(r->payload, &desc);
++      D3D11_SUBRESOURCE_DATA data = {
++         .pSysMem = r->payload + NPT_CREATION_TEXTURE2D11_DESC_SIZE,
++         .SysMemPitch = desc.Width * 4, .SysMemSlicePitch = desc.Width * desc.Height * 4 };
++      hr = create(parent, &desc, &data, (ID3D11Texture2D **)object);
++      break;
++   }
++   case NPT_CREATION_BUFFER12: {
++      if (!parent) return EINVAL;
++      PFN_ID3D12Device_CreateCommittedResource create = NPT_COM_VTBL_FUNC(
++         PFN_ID3D12Device_CreateCommittedResource, npt_com_vtable(parent),
++         NPT_VTBL_ID3D12Device_CreateCommittedResource);
++      if (!create) return ENOSYS;
++      D3D12_HEAP_PROPERTIES heap = { .Type = (D3D12_HEAP_TYPE)r->flags,
++         .CreationNodeMask = 1, .VisibleNodeMask = 1 };
++      D3D12_RESOURCE_DESC desc;
++      npt_buffer_description(r->argument, &desc);
++      D3D12_RESOURCE_STATES state = heap.Type == D3D12_HEAP_TYPE_UPLOAD ?
++         D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST;
++      hr = create(parent, &heap, D3D12_HEAP_FLAG_NONE, &desc, state, NULL, &iid, object);
++      if (NPT_FAILED(hr) || !*object) return EIO;
++      int err = npt_buffer_transfer(*object, r->payload, r->payload_size, true);
++      if (err) return err;
++      break;
++   }
++   case NPT_CREATION_FENCE12: {
++      if (!parent) return EINVAL;
++      PFN_ID3D12Device_CreateFence fn = NPT_COM_VTBL_FUNC(
++         PFN_ID3D12Device_CreateFence, npt_com_vtable(parent),
++         NPT_VTBL_ID3D12Device_CreateFence);
++      if (!fn) return ENOSYS;
++      hr = fn(parent, r->argument, (D3D12_FENCE_FLAGS)r->flags, &iid, object);
++      break;
++   }
++   default:
++      return ENOTSUP;
++   }
++   /* replay destroys a non-NULL failure output before prior successes. */
++   if (NPT_FAILED(hr) || !*object) return EIO;
++   void *identity = npt_object_identity_of(*object);
++   if (npt_identity_find_locked(ctx, identity)) return ENOTSUP;
++   /* Unlike the ordinary best-effort registration path, import must report
++    * every allocation failure and leave neither half of a mapping behind. */
++   struct npt_object *e = calloc(1, sizeof(*e));
++   struct npt_identity *ident = calloc(1, sizeof(*ident));
++   uint64_t *ids = malloc(sizeof(*ids));
++   if (!e || !ident || !ids) {
++      free(e); free(ident); free(ids);
++      return ENOMEM;
++   }
++   e->id = r->id;
++   e->type = (npt_object_type)r->object_type;
++   e->host_ptr = *object;
++   e->identity = identity;
++   e->regs = 1;
++   e->has_creation = e->creation_attempted = true;
++   e->creation = *r;
++   e->creation.payload = NULL;
++   e->creation.payload_size = 0;
++   if (r->kind == NPT_CREATION_VERTEX_SHADER11 || r->kind == NPT_CREATION_PIXEL_SHADER11) {
++      e->creation.payload = malloc(r->payload_size);
++      if (!e->creation.payload) { free(e); free(ident); free(ids); return ENOMEM; }
++      e->creation.payload_size = r->payload_size;
++      memcpy(e->creation.payload, r->payload, r->payload_size);
++   }
++   if (r->kind == NPT_CREATION_BUFFER11) npt_buffer11_decode(r->payload, &e->buffer11_desc);
++   if (r->kind == NPT_CREATION_TEXTURE2D11) npt_texture2d11_decode(r->payload, &e->texture2d11_desc);
++   *ids = r->id;
++   ident->unknown = identity;
++   ident->primary_id = r->id;
++   ident->ids = ids;
++   ident->count = ident->cap = 1;
++   struct hash_entry *ie = _mesa_hash_table_insert(ctx->identity_table, identity, ident);
++   struct hash_entry *oe = ie ? _mesa_hash_table_insert(ctx->object_table, &e->id, e) : NULL;
++   if (!oe) {
++      if (ie) _mesa_hash_table_remove(ctx->identity_table, ie);
++      free(ids); free(ident); free(e->creation.payload); free(e);
++      return ENOMEM;
++   }
++   return 0;
++}
++
++static void
++npt_context_replay_destroy(const struct npt_creation_record *r, void *object,
++                           void *cookie)
++{
++   struct npt_context *ctx = cookie;
++   if (r->kind == NPT_CREATION_CONTEXT11_IMMEDIATE) {
++      PFN_ID3D11DeviceContext_ClearState clear = NPT_COM_VTBL_FUNC(
++         PFN_ID3D11DeviceContext_ClearState, npt_com_vtable(object),
++         NPT_VTBL_ID3D11DeviceContext_ClearState);
++      if (clear) clear(object);
++   }
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &r->id);
++   if (entry && ((struct npt_object *)entry->data)->host_ptr == object)
++      npt_context_unregister_locked(ctx, entry);
++   npt_com_release(object);
++}
++
++static bool
++npt_context_creation_background_idle(const struct npt_context *ctx)
++{
++   if (!list_is_empty(&ctx->rings) || !list_is_empty(&ctx->deferred_releases) ||
++       !list_is_empty(&ctx->async_create.queue) || ctx->async_create.thread_count ||
++       ctx->object_waiters || ctx->cs_fatal_error || ctx->sync_maps.count ||
++       ctx->destroyed_ring_count || ctx->ring_monitor.started ||
++       ctx->async_create.stop || ctx->wait_ring.id || ctx->multi_ring ||
++       !list_is_empty(&ctx->event_pending_arms) ||
++       !list_is_empty(&ctx->event_pending_fences) ||
++       ctx->feedback.pending_count ||
++       (ctx->resource_table && ctx->resource_table->entries) ||
++       (ctx->pending_blob_table && ctx->pending_blob_table->entries) ||
++       (ctx->heap_import_table && ctx->heap_import_table->entries) ||
++       (ctx->feedback.table && ctx->feedback.table->entries) ||
++       (ctx->event_proxies && ctx->event_proxies->entries))
++      return false;
++   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->sync_queues); i++)
++      if (ctx->sync_queues[i]) return false;
++   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->gate_ring); i++) {
++#if defined(__linux__)
++      if (ctx->gate_ring[i].fd >= 0) return false;
++#elif defined(__APPLE__)
++      if (ctx->gate_ring[i].handle) return false;
++#else
++      if (ctx->gate_ring[i].read_fd >= 0 || ctx->gate_ring[i].write_fd >= 0)
++         return false;
++#endif
++   }
++   return true;
++}
++
++/* Called only by the serialized control dispatcher, with no out-of-band
++ * fence socket attached. No ring/async/sync actor may exist in this subset;
++ * the owner dispatcher cannot start one until archive IO returns. */
++bool
++npt_context_creations_quiescent(struct npt_context *ctx)
++{
++   if (!ctx || !ctx->object_table || !ctx->identity_table) return false;
++   mtx_lock(&ctx->object_mutex);
++   bool idle = npt_context_creation_background_idle(ctx);
++   mtx_unlock(&ctx->object_mutex);
++   return idle;
++}
++
++static bool
++npt_context_creation_empty(const struct npt_context *ctx)
++{
++   return !ctx->object_table->entries && !ctx->identity_table->entries &&
++          npt_context_creation_background_idle(ctx);
++}
++
++int
++npt_context_import_creations(struct npt_context *ctx, FILE *file, uint64_t tag)
++{
++   if (!ctx || !file || !tag || !ctx->object_table || !ctx->identity_table)
++      return EINVAL;
++   if (atomic_load_explicit(&ctx->archive_unsafe, memory_order_acquire))
++      return ENOTSUP;
++   struct npt_creation_record *records = NULL;
++   uint32_t count = 0;
++   int err = npt_creation_read(file, tag, &records, &count);
++   if (err) return err;
++   for (uint32_t i = 0; i < count && !err; i++)
++      err = npt_creation_validate_renderer(&records[i]);
++   if (!err) {
++      const struct npt_creation_replay_callbacks callbacks = {
++         .create = npt_context_replay_create,
++         .destroy = npt_context_replay_destroy,
++      };
++      mtx_lock(&ctx->object_mutex);
++      err = npt_context_creation_empty(ctx) ?
++         npt_creation_replay(records, count, &callbacks, ctx) : EBUSY;
++      mtx_unlock(&ctx->object_mutex);
++   }
++   npt_creation_free(records, count);
++   return err;
+ }
+ 
+ /* Caller holds object_mutex.  The id already registered for `ident`'s
+@@ -713,6 +1319,7 @@
+    struct npt_object *e = entry->data;
+    const uint64_t id = e->id;
+    npt_identity_remove_locked(ctx, e);
++   free(e->creation.payload);
+    free(e);
+    _mesa_hash_table_remove(ctx->object_table, entry);
+    /* Invalidate this id's slot in every decoder's lookup cache before
+@@ -1110,6 +1717,7 @@
+    if (!ctx)
+       return NULL;
+ 
++   atomic_init(&ctx->archive_unsafe, false);
+    ctx->ctx_id = ctx_id;
+    ctx->retire_fence = retire_fence;
+ 
+@@ -1294,6 +1902,7 @@
+    /* Guests are expected to release every COM object before context
+     * teardown.  Free any straggler entries to plug a guest leak. */
+    hash_table_foreach(ctx->object_table, entry) {
++      free(((struct npt_object *)entry->data)->creation.payload);
+       free(entry->data);
+    }
+    _mesa_hash_table_destroy(ctx->object_table, NULL);
+@@ -1551,6 +2160,44 @@
+    return ok;
+ }
+ 
++static bool
++npt_context_archive_command_supported(uint32_t cmd_type)
++{
++   switch (cmd_type) {
++   case NPT_CMD_TYPE_TOPLEVEL(1, 1):
++   case NPT_CMD_TYPE_TOPLEVEL(3, 0):
++   case NPT_CMD_TYPE_TOPLEVEL(2, 0):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11Device,
++                     NPT_METHOD_ID3D11Device_CreateBuffer):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11Device,
++                     NPT_METHOD_ID3D11Device_CreateTexture2D):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11Device, NPT_METHOD_ID3D11Device_CreateVertexShader):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11Device, NPT_METHOD_ID3D11Device_CreatePixelShader):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11Device, NPT_METHOD_ID3D11Device_CreateRenderTargetView):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_VSSetShader):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_PSSetShader):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_OMSetRenderTargets):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_RSSetViewports):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_IASetPrimitiveTopology):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_Draw):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_ClearRenderTargetView):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_ClearState):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D12Device,
++                     NPT_METHOD_ID3D12Device_CreateFence):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D12Device,
++                     NPT_METHOD_ID3D12Device_CreateCommittedResource):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D12Fence,
++                     NPT_METHOD_ID3D12Fence_Signal):
++   case NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D12Fence,
++                     NPT_METHOD_ID3D12Fence_GetCompletedValue):
++   case NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM,
++                               NPT_TRANSPORT_COM_RELEASE):
++      return true;
++   default:
++      return false;
++   }
++}
++
+ /* cmd_type groups: 0 = transport (consumer-defined), 1-3 = top-level,
+  * 255 = COM.  Transport commands must be intercepted here; the
+  * protocol's default dispatcher sets fatal on them. */
+@@ -1564,6 +2211,9 @@
+    npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
+    if (npt_cs_decoder_get_fatal(dec))
+       return false;
++
++   if (!npt_context_archive_command_supported(peek.cmd_type))
++      atomic_store_explicit(&ctx->archive_unsafe, true, memory_order_release);
+ 
+    const uint32_t group = (peek.cmd_type >> 24) & 0xFFu;
+ 
+@@ -1723,17 +2373,31 @@
+                  "a GPU dmabuf", res_id, blob_size);
+       if (fd < 0)
+          fd = os_create_anonymous_file(blob_size, "npt-shmem");
+-      if (fd < 0)
++      if (fd < 0) {
++         fprintf(stderr,
++                 "npt: create_resource: res=%u ctx=%u anonymous-file failed "
++                 "(blob=%" PRIu64 ", size=%" PRIu64 ", errno=%d)\n",
++                 res_id, ctx->ctx_id, blob_id, blob_size, errno);
+          return false;
++      }
+ 
+       void *data = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+       if (data == MAP_FAILED) {
++         int error = errno;
++         fprintf(stderr,
++                 "npt: create_resource: res=%u ctx=%u mmap failed "
++                 "(size=%" PRIu64 ", fd=%d, errno=%d)\n",
++                 res_id, ctx->ctx_id, blob_size, fd, error);
+          close(fd);
++         errno = error;
+          return false;
+       }
+ 
+       struct npt_resource *res = calloc(1, sizeof(*res));
+       if (!res) {
++         fprintf(stderr,
++                 "npt: create_resource: res=%u ctx=%u calloc failed "
++                 "(size=%zu)\n", res_id, ctx->ctx_id, sizeof(*res));
+          munmap(data, blob_size);
+          close(fd);
+          return false;
+@@ -1766,6 +2430,8 @@
+       if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
+          mtx_unlock(&ctx->resource_mutex);
+          npt_log("create_resource: duplicate res_id %u", res_id);
++         fprintf(stderr, "npt: create_resource: duplicate res=%u ctx=%u\n",
++                 res_id, ctx->ctx_id);
+          munmap(data, blob_size);
+          if (res->u.fd >= 0)
+             close(res->u.fd);
+@@ -1799,8 +2465,12 @@
+          _mesa_hash_table_remove(ctx->pending_blob_table, entry);
+       mtx_unlock(&ctx->pending_blob_mutex);
+ 
+-      if (!pb)
++      if (!pb) {
++         fprintf(stderr,
++                 "npt: create_resource: res=%u ctx=%u pending blob %" PRIu64
++                 " missing\n", res_id, ctx->ctx_id, blob_id);
+          return false;
++      }
+ 
+       /* Record the binding in the resource table too, so a same-
+        * context SHARED_OPEN_RES on this res_id resolves without an
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -10,6 +10,7 @@
+ 
+ #include "npt_common.h"
+ #include "npt_cs.h"
++#include "npt_creation.h"
+ #include "npt_event.h"
+ #include "npt_feedback.h"
+ #include "npt_renderer.h"
+@@ -88,6 +89,7 @@
+ 
+ struct npt_context {
+    uint32_t ctx_id;
++   atomic_bool archive_unsafe;
+ 
+    /* Caller-supplied tag for log lines (typically the guest process
+     * name).  May be NULL. */
+@@ -518,4 +520,64 @@
+                             uint64_t new_guest_id,
+                             struct npt_wire_object_ref *ref);
+ 
++/* Internal creation hooks. Captures GUID fields without host pointers. A
++ * non-NULL parent must resolve to exactly one recorded device in this table.
++ * Called only on a successful host Create; generated registration is idempotent. */
++void npt_context_record_buffer(struct npt_context *ctx, uint64_t id, void *obj,
++                               void *parent, const GUID *iid,
++                               const D3D12_HEAP_PROPERTIES *heap,
++                               D3D12_HEAP_FLAGS flags,
++                               const D3D12_RESOURCE_DESC *desc,
++                               D3D12_RESOURCE_STATES state,
++                               const D3D12_CLEAR_VALUE *clear);
++void npt_context_invalidate_creation(struct npt_context *ctx, void *obj);
++void npt_context_record_buffer11(struct npt_context *ctx, uint64_t id, void *obj,
++                                 void *parent, const D3D11_BUFFER_DESC *desc);
++void npt_context_record_texture2d11(struct npt_context *ctx, uint64_t id, void *obj,
++                                    void *parent, const D3D11_TEXTURE2D_DESC *desc);
++void npt_context_record_shader11(struct npt_context *ctx, uint64_t id, void *obj,
++                                  void *parent, bool vertex, const void *bytes, size_t size);
++void npt_context_record_target11(struct npt_context *ctx, uint64_t id, void *obj,
++                                  void *texture);
++void npt_context_record_creation(struct npt_context *ctx, uint64_t id,
++                                 void *obj, npt_object_type type, uint32_t kind,
++                                 void *parent, const GUID *iid,
++                                 uint64_t argument, uint32_t flags);
++
++/* Serialized control owner only, with no separate fence socket/dispatcher.
++ * Accepts only contexts without any ring/background work or resource state. */
++bool npt_context_creations_quiescent(struct npt_context *ctx);
++
++/* Restricted creation checkpoint, not a full GPU snapshot. The serialized
++ * control owner MUST exclude every external context/COM operation and any
++ * separate proxy fence socket/dispatcher until return. Export first requires
++ * npt_context_creations_quiescent: no rings, background actors, resources,
++ * sync/event or feedback state, even if they appear drained.
++ * All live object-table entries must be covered, single-registration and in
++ * the recorded type. FENCE12 accepts only flags=0 (no shared, cross-adapter or
++ * non-monitored fences). Under object_mutex, export calls the real host COM
++ * GetCompletedValue for each fence; UINT64_MAX (device removed) returns EIO.
++ * The unchanged record layout uses FENCE12.argument as the CAPTURED completed
++ * value, replayed as CreateFence InitialValue, rather than the original
++ * creation InitialValue. Other kinds still store their creation arguments.
++ * Restricted D3D11 archives also capture tracked VS/PS bytecode, resources,
++ * default Texture2D render views and immediate-context bindings/viewports.
++ * Ring/background/event state is still unsupported. Validation/capture
++ * failures return errno before any write. */
++int npt_context_export_creations(struct npt_context *ctx, FILE *file,
++                                  uint64_t protocol_tag);
++
++/* Recreate the restricted archive through the loaded host COM backend. Caller
++ * must stop all context operations for the entire call. Requires empty object,
++ * resource, ring, feedback and pending-work state; EBUSY preserves old state.
++ * Validates all renderer IID/type/kind/flags before creating anything. Failure
++ * removes every imported ID and releases all COM outputs in reverse order.
++ * Success transfers one reference per ID to the normal COM_RELEASE path.
++ * FENCE12.argument restores the captured completed value as InitialValue;
++ * flags must be zero and UINT64_MAX is rejected. Other records restore only
++ * creation arguments. Restricted D3D11 bindings are restored after resources
++ * and shaders. Queued GPU work and ring restore remain unsupported. */
++int npt_context_import_creations(struct npt_context *ctx, FILE *file,
++                                  uint64_t protocol_tag);
++
+ #endif /* NPT_CONTEXT_H */
+--- a/src/neptune/npt_overrides_toplevel.c
++++ b/src/neptune/npt_overrides_toplevel.c
+@@ -37,7 +37,7 @@
+ }
+ 
+ static HRESULT
+-npt_override_CreateDXGIFactory1(UNUSED struct npt_dispatch_context *dctx,
++npt_override_CreateDXGIFactory1(struct npt_dispatch_context *dctx,
+                                 struct npt_command_CreateDXGIFactory1 *args)
+ {
+    struct npt_d3d_library *lib = npt_renderer_get_library();
+@@ -46,6 +46,11 @@
+       return args->ret;
+    }
+    args->ret = lib->pfn_CreateDXGIFactory1(args->riid, args->ppFactory);
++   if (NPT_SUCCEEDED(args->ret) && args->ppFactory && *args->ppFactory)
++      npt_context_record_creation(npt_context_from_dispatch(dctx),
++         args->_guest_id_ppFactory, *args->ppFactory,
++         npt_object_type_from_iid(args->riid), NPT_CREATION_FACTORY1,
++         NULL, args->riid, 0, 0);
+    return args->ret;
+ }
+ 
+@@ -68,7 +73,7 @@
+ /* ================================================================== */
+ 
+ static HRESULT
+-npt_override_D3D11CreateDevice(UNUSED struct npt_dispatch_context *dctx,
++npt_override_D3D11CreateDevice(struct npt_dispatch_context *dctx,
+                                struct npt_command_D3D11CreateDevice *args)
+ {
+    struct npt_d3d_library *lib = npt_renderer_get_library();
+@@ -77,6 +82,7 @@
+       return args->ret;
+    }
+ 
++   D3D_FEATURE_LEVEL chosen = 0;
+    args->ret = lib->pfn_D3D11CreateDevice(
+       args->pAdapter,
+       args->DriverType,
+@@ -88,8 +94,26 @@
+       args->FeatureLevels,
+       args->SDKVersion,
+       args->ppDevice,
+-      args->pFeatureLevel,
++      &chosen,
+       args->ppImmediateContext);
++   if (NPT_SUCCEEDED(args->ret)) {
++      if (args->pFeatureLevel) *args->pFeatureLevel = chosen;
++      if (!args->pAdapter && !args->Software &&
++          args->DriverType == D3D_DRIVER_TYPE_HARDWARE && args->SDKVersion == 7 &&
++          !(args->Flags & ~D3D11_CREATE_DEVICE_BGRA_SUPPORT) &&
++          (chosen == D3D_FEATURE_LEVEL_11_0 || chosen == D3D_FEATURE_LEVEL_11_1) &&
++          args->ppDevice && *args->ppDevice) {
++         struct npt_context *ctx = npt_context_from_dispatch(dctx);
++         npt_context_record_creation(ctx, args->_guest_id_ppDevice, *args->ppDevice,
++            NPT_OBJECT_TYPE_ID3D11DEVICE, NPT_CREATION_DEVICE11_DEFAULT,
++            NULL, &NPT_IID_ID3D11Device, chosen, args->Flags);
++         if (args->ppImmediateContext && *args->ppImmediateContext)
++            npt_context_record_creation(ctx, args->_guest_id_ppImmediateContext,
++               *args->ppImmediateContext, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT,
++               NPT_CREATION_CONTEXT11_IMMEDIATE, *args->ppDevice,
++               &NPT_IID_ID3D11DeviceContext, 0, 0);
++      }
++   }
+    return args->ret;
+ }
+ 
+@@ -114,7 +138,7 @@
+ /* ================================================================== */
+ 
+ static HRESULT
+-npt_override_D3D12CreateDevice(UNUSED struct npt_dispatch_context *dctx,
++npt_override_D3D12CreateDevice(struct npt_dispatch_context *dctx,
+                                struct npt_command_D3D12CreateDevice *args)
+ {
+    struct npt_d3d_library *lib = npt_renderer_get_library();
+@@ -126,6 +150,12 @@
+                                            args->MinimumFeatureLevel,
+                                            args->riid,
+                                            args->ppDevice);
++   if (NPT_SUCCEEDED(args->ret) && !args->pAdapter &&
++       args->ppDevice && *args->ppDevice)
++      npt_context_record_creation(npt_context_from_dispatch(dctx),
++         args->_guest_id_ppDevice, *args->ppDevice,
++         npt_object_type_from_iid(args->riid), NPT_CREATION_DEVICE12_DEFAULT,
++         NULL, args->riid, args->MinimumFeatureLevel, 0);
+    return args->ret;
+ }
+ 
+--- a/src/neptune/npt_overrides_d3d12_device.c
++++ b/src/neptune/npt_overrides_d3d12_device.c
+@@ -20,10 +20,12 @@
+  */
+ 
+ #include "npt_common.h"
++#include "npt_context.h"
+ #include "npt_overrides.h"
+ 
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune-protocol/npt_protocol_host_id3d12device.h"
++#include "neptune-protocol/npt_protocol_host_id3d12resource.h"
+ 
+ static HRESULT
+ reject_ID3D12Device_CreateSharedHandle(
+@@ -103,7 +105,80 @@
+    return args->ret;
+ }
+ 
++static HRESULT
++npt_override_ID3D12Device_CreateFence(
++   struct npt_dispatch_context *dctx,
++   struct npt_command_ID3D12Device_CreateFence *args,
++   PFN_ID3D12Device_CreateFence original)
++{
++   args->ret = original(args->_self, args->InitialValue, args->Flags,
++                        args->riid, args->ppFence);
++   if (NPT_SUCCEEDED(args->ret) && args->ppFence && *args->ppFence)
++      npt_context_record_creation(npt_context_from_dispatch(dctx),
++         args->_guest_id_ppFence, *args->ppFence,
++         npt_object_type_from_iid(args->riid), NPT_CREATION_FENCE12,
++         args->_self, args->riid, args->InitialValue, args->Flags);
++   return args->ret;
++}
++
++static HRESULT
++npt_override_ID3D12Device_CreateCommittedResource(
++   struct npt_dispatch_context *dctx,
++   struct npt_command_ID3D12Device_CreateCommittedResource *args,
++   PFN_ID3D12Device_CreateCommittedResource original)
++{
++   args->ret = original(args->_self, args->pHeapProperties, args->HeapFlags,
++      args->pDesc, args->InitialResourceState, args->pOptimizedClearValue,
++      args->riidResource, args->ppvResource);
++   if (NPT_SUCCEEDED(args->ret) && args->ppvResource && *args->ppvResource)
++      npt_context_record_buffer(npt_context_from_dispatch(dctx),
++         args->_guest_id_ppvResource, *args->ppvResource, args->_self,
++         args->riidResource, args->pHeapProperties, args->HeapFlags, args->pDesc,
++         args->InitialResourceState, args->pOptimizedClearValue);
++   return args->ret;
++}
++
++static D3D12_GPU_VIRTUAL_ADDRESS
++npt_override_ID3D12Resource_GetGPUVirtualAddress(
++   struct npt_dispatch_context *dctx,
++   struct npt_command_ID3D12Resource_GetGPUVirtualAddress *args,
++   PFN_ID3D12Resource_GetGPUVirtualAddress original)
++{
++   npt_context_invalidate_creation(npt_context_from_dispatch(dctx), args->_self);
++   args->ret = original(args->_self);
++   return args->ret;
++}
++
++static HRESULT
++npt_override_ID3D12Resource_Map(
++   struct npt_dispatch_context *dctx,
++   struct npt_command_ID3D12Resource_Map *args,
++   PFN_ID3D12Resource_Map original)
++{
++   npt_context_invalidate_creation(npt_context_from_dispatch(dctx), args->_self);
++   args->ret = original(args->_self, args->Subresource, args->pReadRange, args->ppData);
++   return args->ret;
++}
++
++static void
++npt_override_ID3D12Resource_Unmap(
++   struct npt_dispatch_context *dctx,
++   struct npt_command_ID3D12Resource_Unmap *args,
++   PFN_ID3D12Resource_Unmap original)
++{
++   npt_context_invalidate_creation(npt_context_from_dispatch(dctx), args->_self);
++   original(args->_self, args->Subresource, args->pWrittenRange);
++}
++
++struct npt_dispatch_id3d12resource_overrides npt_id3d12resource_overrides = {
++   .Map = npt_override_ID3D12Resource_Map,
++   .Unmap = npt_override_ID3D12Resource_Unmap,
++   .GetGPUVirtualAddress = npt_override_ID3D12Resource_GetGPUVirtualAddress,
++};
++
+ struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides = {
++   .CreateCommittedResource = npt_override_ID3D12Device_CreateCommittedResource,
++   .CreateFence = npt_override_ID3D12Device_CreateFence,
+    .CreateSharedHandle = reject_ID3D12Device_CreateSharedHandle,
+    .OpenSharedHandle = reject_ID3D12Device_OpenSharedHandle,
+    .OpenSharedHandleByName = reject_ID3D12Device_OpenSharedHandleByName,
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -110,6 +110,7 @@
+ neptune_sources = [
+    'neptune/npt_common.c',
+    'neptune/npt_context.c',
++   'neptune/npt_creation.c',
+    'neptune/npt_cs.c',
+    'neptune/npt_feedback.c',
+    'neptune/npt_event.c',
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -40,6 +40,8 @@
+    RENDER_CONTEXT_OP_SUBMIT_CMD,
+    RENDER_CONTEXT_OP_SUBMIT_FENCE,
+    RENDER_CONTEXT_OP_ATTACH_FENCE_SOCKET,
++   RENDER_CONTEXT_OP_EXPORT_CREATIONS,
++   RENDER_CONTEXT_OP_IMPORT_CREATIONS,
+ 
+    RENDER_CONTEXT_OP_COUNT,
+ };
+@@ -238,6 +240,25 @@
+    struct render_context_op_header header;
+ };
+ 
++/* Internal Neptune creation archive control. One archive fd follows via
++ * SCM_RIGHTS. The tag is negotiated by the embedder; it is not a public ABI.
++ * The worker never trusts a wire quiesced bit: dispatch rejects live state
++ * unless its backend can establish an exclusive quiescence lease. */
++struct render_context_op_creation_request {
++   struct render_context_op_header header;
++   uint64_t protocol_tag;
++};
++
++struct render_context_op_creation_reply {
++   int32_t error; /* zero on success, otherwise errno */
++};
++
++static inline bool
++render_context_creation_request_valid(size_t size, int fd_count)
++{
++   return size == sizeof(struct render_context_op_creation_request) && fd_count == 1;
++}
++
+ union render_context_op_request {
+    struct render_context_op_header header;
+    struct render_context_op_nop_request nop;
+@@ -248,6 +269,8 @@
+    struct render_context_op_submit_cmd_request submit_cmd;
+    struct render_context_op_submit_fence_request submit_fence;
+    struct render_context_op_attach_fence_socket_request attach_fence_socket;
++   struct render_context_op_creation_request export_creations;
++   struct render_context_op_creation_request import_creations;
+ };
+ 
+ #ifdef __APPLE__
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -25,6 +25,29 @@
+    atomic_store(&ctx->shmem_timelines[ring_idx], seqno);
+    if (ctx->fence_eventfd >= 0)
+       write_eventfd(ctx->fence_eventfd, 1);
++}
++
++static bool
++render_context_dispatch_creations(struct render_context *ctx,
++                                  const union render_context_op_request *request,
++                                  const int *fds, int fd_count)
++{
++   if (!render_context_creation_request_valid(sizeof(request->export_creations),
++                                               fd_count))
++      return false;
++
++   const bool import = request->header.op == RENDER_CONTEXT_OP_IMPORT_CREATIONS;
++   const struct render_context_op_creation_reply reply = {
++      .error = render_state_creation_control(ctx->ctx_id, import,
++                                             request->export_creations.protocol_tag,
++                                             fds[0]),
++   };
++   /* The adapter borrows the fd. Dispatch owns and closes it exactly once,
++    * including when sending the reply fails (the generic fail path closes it). */
++   if (!render_socket_send_reply(&ctx->socket, &reply, sizeof(reply)))
++      return false;
++   close(fds[0]);
++   return true;
+ }
+ 
+ static bool
+@@ -285,6 +308,12 @@
+       RENDER_CONTEXT_DISPATCH(SUBMIT_CMD, submit_cmd, 0),
+       RENDER_CONTEXT_DISPATCH(SUBMIT_FENCE, submit_fence, 0),
+       RENDER_CONTEXT_DISPATCH(ATTACH_FENCE_SOCKET, attach_fence_socket, 1),
++      [RENDER_CONTEXT_OP_EXPORT_CREATIONS] = {
++         sizeof(struct render_context_op_creation_request), 1,
++         render_context_dispatch_creations },
++      [RENDER_CONTEXT_OP_IMPORT_CREATIONS] = {
++         sizeof(struct render_context_op_creation_request), 1,
++         render_context_dispatch_creations },
+ #undef RENDER_CONTEXT_DISPATCH
+    };
+ 
+@@ -302,14 +331,18 @@
+ 
+    assert((unsigned int)req_fd_count <= ARRAY_SIZE(req_fds));
+ 
+-   if (req.header.op >= RENDER_CONTEXT_OP_COUNT) {
++   if (req_size < sizeof(req.header) ||
++       (unsigned)req.header.op >= RENDER_CONTEXT_OP_COUNT) {
+       render_log("invalid context op %d", req.header.op);
+       goto fail;
+    }
+ 
+    const struct render_context_dispatch_entry *entry =
+       &render_context_dispatch_table[req.header.op];
+-   if (entry->expect_size != req_size || entry->max_fd_count < req_fd_count) {
++   const bool creations = req.header.op == RENDER_CONTEXT_OP_EXPORT_CREATIONS ||
++                          req.header.op == RENDER_CONTEXT_OP_IMPORT_CREATIONS;
++   if (entry->expect_size != req_size || entry->max_fd_count < req_fd_count ||
++       (creations && !render_context_creation_request_valid(req_size, req_fd_count))) {
+       render_log("invalid request size (%zu) or fd count (%d) for context op %d",
+                  req_size, req_fd_count, req.header.op);
+       goto fail;
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -6,6 +6,7 @@
+ #include "render_state.h"
+ 
+ #include <inttypes.h>
++#include <errno.h>
+ 
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+ #include "c11/threads.h"
+@@ -307,6 +308,37 @@
+    render_state_remove_context(ctx);
+ }
+ 
++/* Embedder may pin a build/backend fingerprint; zero disables archive IO. */
++#ifndef NPT_CREATION_CONTRACT_TAG
++#define NPT_CREATION_CONTRACT_TAG 0
++#endif
++
++int
++render_state_creation_control(uint32_t ctx_id, bool import,
++                              uint64_t protocol_tag, int fd)
++{
++   struct render_context *ctx = render_state_lookup_context(ctx_id);
++   if (!ctx)
++      return ENOENT;
++   SCOPE_LOCK_RENDERER();
++   switch (ctx->backend) {
++#ifdef ENABLE_NEPTUNE
++   case RENDER_BACKEND_NEPTUNE:
++      /* Only the control owner may enter, without an out-of-band dispatcher.
++       * The renderer separately rejects every ring/background actor. */
++      if (ctx->fence_thread_created || ctx->fence_socket_fd >= 0)
++         return EBUSY;
++      return npt_renderer_creation_control(ctx_id, import, protocol_tag,
++                                            NPT_CREATION_CONTRACT_TAG, fd, true);
++#endif
++   default:
++      (void)import;
++      (void)protocol_tag;
++      (void)fd;
++      return ENOTSUP;
++   }
++}
++
+ bool
+ render_state_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size)
+ {
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -22,6 +22,10 @@
+ 
+ void
+ render_state_destroy_context(uint32_t ctx_id);
++
++int
++render_state_creation_control(uint32_t ctx_id, bool import,
++                              uint64_t protocol_tag, int fd);
+ 
+ bool
+ render_state_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size);
+--- a/src/neptune/npt_renderer.c
++++ b/src/neptune/npt_renderer.c
+@@ -16,6 +16,7 @@
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune_hw.h"
+ #include "npt_context.h"
++#include "npt_creation_control.h"
+ #include "npt_library.h"
+ #include "npt_profile.h"
+ 
+@@ -261,6 +262,20 @@
+    npt_context_destroy(ctx);
+ }
+ 
++int
++npt_renderer_creation_control(uint32_t ctx_id, bool import, uint64_t protocol_tag,
++                              uint64_t expected_tag, int fd, bool quiesced)
++{
++   if (!npt_state.initialized)
++      return ENOENT;
++   struct npt_context *ctx = npt_renderer_lookup_context(ctx_id);
++   if (!ctx)
++      return ENOENT;
++   if (!quiesced || !npt_context_creations_quiescent(ctx))
++      return EBUSY;
++   return npt_creation_control(ctx, import, protocol_tag, expected_tag, fd, true);
++}
++
+ bool
+ npt_renderer_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size)
+ {
+--- a/src/neptune/npt_renderer.h
++++ b/src/neptune/npt_renderer.h
+@@ -53,6 +53,12 @@
+ void
+ npt_renderer_destroy_context(uint32_t ctx_id);
+ 
++/* Internal only. Caller holds exclusive quiescence and lifetime lease and
++ * supplies a trusted negotiated tag. The render loop currently has no lease. */
++int
++npt_renderer_creation_control(uint32_t ctx_id, bool import, uint64_t protocol_tag,
++                              uint64_t expected_tag, int fd, bool quiesced);
++
+ bool
+ npt_renderer_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size);
+ 
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -710,6 +710,33 @@
+    free(ctx);
+ }
+ 
++int
++proxy_context_neptune_creation_control(struct virgl_context *base, bool import,
++                                        uint64_t tag, int fd)
++{
++   struct proxy_context *ctx = (struct proxy_context *)base;
++   if (ctx->capset_id != VIRTGPU_DRM_CAPSET_NEPTUNE)
++      return ENOTSUP;
++   if (fd < 0)
++      return EBADF;
++   /* A live out-of-band dispatcher cannot hold an exclusive control lease.
++    * Do not detach it or weaken the worker's ring/background/resource checks.
++    */
++   if (ctx->fence_socket_fd >= 0)
++      return EBUSY;
++
++   struct render_context_op_creation_request req;
++   memset(&req, 0, sizeof(req));
++   req.header.op = import ? RENDER_CONTEXT_OP_IMPORT_CREATIONS :
++                            RENDER_CONTEXT_OP_EXPORT_CREATIONS;
++   req.protocol_tag = tag;
++   struct render_context_op_creation_reply reply;
++   if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &fd, 1) ||
++       !proxy_socket_receive_reply(&ctx->socket, &reply, sizeof(reply)))
++      return EIO;
++   return reply.error < 0 ? EPROTO : reply.error;
++}
++
+ static void
+ proxy_context_init_base(struct proxy_context *ctx)
+ {
+@@ -723,6 +750,7 @@
+    ctx->base.get_fencing_fd = proxy_context_get_fencing_fd;
+    ctx->base.retire_fences = proxy_context_retire_fences;
+    ctx->base.submit_fence = proxy_context_submit_fence;
++   ctx->base.neptune_creation_control = proxy_context_neptune_creation_control;
+ }
+ 
+ static bool
+--- a/src/proxy/proxy_context.h
++++ b/src/proxy/proxy_context.h
+@@ -77,4 +77,8 @@
+    } sync_thread;
+ };
+ 
++/* Caller owns serialization with all other operations on this context. */
++int proxy_context_neptune_creation_control(struct virgl_context *base, bool import,
++                                            uint64_t tag, int fd);
++
+ #endif /* PROXY_CONTEXT_H */
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -133,6 +133,12 @@
+                        uint32_t ring_idx,
+                        uint64_t fence_id);
+ 
++   /* Experimental Hv private restricted Neptune creation archive control.
++    * Serialized with context submission/destruction by the caller; positive errno.
++    */
++   int (*neptune_creation_control)(struct virgl_context *ctx, bool import,
++                                    uint64_t tag, int fd);
++
+    /* For DRM native contexts, return the device fd: */
+    int (*get_device_fd)(struct virgl_context *ctx);
+ 
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -43,6 +43,9 @@
+ #include "vkr_allocator.h"
+ #include "drm_renderer.h"
+ #include "proxy/proxy_renderer.h"
++#ifdef ENABLE_NEPTUNE
++#include "neptune/npt_renderer.h"
++#endif
+ #include "vrend/vrend_renderer.h"
+ #include "vrend/vrend_winsys.h"
+ 
+@@ -79,6 +82,61 @@
+ };
+ 
+ static struct global_state state;
++
++/* Embedder pins the same build/backend contract in the client and worker. */
++#ifndef NPT_CREATION_CONTRACT_TAG
++#define NPT_CREATION_CONTRACT_TAG 0
++#endif
++
++uint32_t
++virgl_renderer_neptune_creation_capabilities(void)
++{
++#if defined(ENABLE_NEPTUNE) && NPT_CREATION_CONTRACT_TAG != 0
++   return 1u;
++#else
++   return 0;
++#endif
++}
++
++uint64_t
++virgl_renderer_neptune_creation_contract_tag(void)
++{
++#ifdef ENABLE_NEPTUNE
++   return NPT_CREATION_CONTRACT_TAG;
++#else
++   return 0;
++#endif
++}
++
++int
++virgl_renderer_neptune_creation_control(uint32_t ctx_id, int import,
++                                         uint64_t tag, int fd)
++{
++   if (import != 0 && import != 1)
++      return EINVAL;
++   if (fd < 0)
++      return EBADF;
++   struct virgl_context *ctx = state.context_initialized ?
++      virgl_context_lookup(ctx_id) : NULL;
++   if (ctx) {
++      if (ctx->capset_id != VIRTGPU_DRM_CAPSET_NEPTUNE ||
++          !ctx->neptune_creation_control)
++         return ENOTSUP;
++      return ctx->neptune_creation_control(ctx, import, tag, fd);
++   }
++#ifdef ENABLE_NEPTUNE
++   /* Direct Neptune contexts live in the renderer's own table. The caller
++    * serializes this entry with submit/destroy; the renderer independently
++    * proves no rings, background actors or resources before archive IO.
++    */
++   return npt_renderer_creation_control(ctx_id, import, tag,
++                                         NPT_CREATION_CONTRACT_TAG, fd, true);
++#else
++   (void)ctx_id;
++   (void)tag;
++   return ENOTSUP;
++#endif
++}
+ 
+ /* new API - just wrap internal API for now */
+ 
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -37,6 +37,21 @@
+ struct iovec;
+ 
+ #define VIRGL_EXPORT  __attribute__((visibility("default")))
++
++/* Experimental Hv private ABI; discover both symbols with dlsym.
++ * Restricted creation archive only: never a full GPU snapshot.
++ * control returns 0 or a positive errno; import must be exactly 0 or 1.
++ * fd is borrowed (SCM_RIGHTS duplicates it for proxy workers), seekable, and
++ * shares its file offset with the worker. Caller serializes against all
++ * context operations, including submit/destroy. The renderer still rejects
++ * rings, background actors, resources and an attached proxy fence socket.
++ * contract_tag returns zero when the build has no usable archive contract.
++ */
++VIRGL_EXPORT int virgl_renderer_neptune_creation_control(uint32_t ctx_id,
++                                                         int import,
++                                                         uint64_t tag, int fd);
++VIRGL_EXPORT uint64_t virgl_renderer_neptune_creation_contract_tag(void);
++VIRGL_EXPORT uint32_t virgl_renderer_neptune_creation_capabilities(void);
+ 
+ typedef void *virgl_renderer_gl_context;
+ 
+--- a/src/neptune/npt_overrides.h
++++ b/src/neptune/npt_overrides.h
+@@ -24,6 +24,7 @@
+ /* ID3D12Device: the shared-HANDLE rejections plus the FEATURE_LEVELS blob
+  * repack (npt_overrides_d3d12_device.c). */
+ extern struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides;
++extern struct npt_dispatch_id3d12resource_overrides npt_id3d12resource_overrides;
+ 
+ /* Pipeline-state Creates run off the ring thread
+  * (npt_overrides_d3d12_pipeline.c). */
+--- /dev/null
++++ b/tests/npt_creation_buffer_test.c
+@@ -0,0 +1,325 @@
++#include "../src/neptune/npt_overrides_toplevel.c"
++#include "../src/neptune/npt_overrides_d3d12_device.c"
++#include <sys/wait.h>
++#include <unistd.h>
++
++HRESULT
++npt_override_ID3D12Device_CreateGraphicsPipelineState(
++   struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device_CreateGraphicsPipelineState *args,
++   PFN_ID3D12Device_CreateGraphicsPipelineState original)
++{
++   (void)ctx; (void)args; (void)original;
++   assert(false);
++   return NPT_E_FAIL;
++}
++HRESULT
++npt_override_ID3D12Device_CreateComputePipelineState(
++   struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device_CreateComputePipelineState *args,
++   PFN_ID3D12Device_CreateComputePipelineState original)
++{
++   (void)ctx; (void)args; (void)original;
++   assert(false);
++   return NPT_E_FAIL;
++}
++
++struct mock_object {
++   void **vtable;
++   unsigned refs;
++   uint8_t bytes[64];
++};
++static struct mock_object device_object, buffer_object, alias_object;
++static void *device_vtable[64], *buffer_vtable[64];
++static unsigned device_creates, buffer_creates, maps, unmaps;
++static bool map_fail, map_null, create_fail;
++static struct npt_d3d_library library;
++void npt_log(const char *fmt, ...) { (void)fmt; }
++void os_log_message(const char *message) { fputs(message, stderr); }
++struct npt_d3d_library *npt_renderer_get_library(void) { return &library; }
++static uint32_t hash_id(const void *value) { return (uint32_t)*(const uint64_t *)value; }
++static bool equal_id(const void *left, const void *right)
++{ return *(const uint64_t *)left == *(const uint64_t *)right; }
++static HRESULT NPT_STDMETHODCALLTYPE query(void *self, const GUID *iid, void **out)
++{
++   (void)iid;
++   *out = self == &alias_object ? &buffer_object : self;
++   ((struct mock_object *)*out)->refs++;
++   return NPT_S_OK;
++}
++static ULONG NPT_STDMETHODCALLTYPE addref(void *self)
++{ return ++((struct mock_object *)self)->refs; }
++static ULONG NPT_STDMETHODCALLTYPE release(void *self)
++{
++   struct mock_object *object = self;
++   assert(object->refs);
++   return --object->refs;
++}
++static HRESULT NPT_STDMETHODCALLTYPE create_device(IUnknown *adapter,
++   D3D_FEATURE_LEVEL level, const IID *iid, void **out)
++{
++   assert(!adapter && level == 0xb000 && !device_object.refs);
++   assert(!memcmp(iid, &NPT_IID_ID3D12Device, sizeof(*iid)));
++   device_creates++;
++   device_object.refs = 1;
++   *out = &device_object;
++   return NPT_S_OK;
++}
++static HRESULT NPT_STDMETHODCALLTYPE create_buffer(void *self,
++   const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags,
++   const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
++   const D3D12_CLEAR_VALUE *clear, const IID *iid, void **out)
++{
++   assert(self == &device_object && device_object.refs && !buffer_object.refs);
++   assert(heap && desc && iid);
++   (void)flags; (void)state; (void)clear;
++   buffer_creates++;
++   buffer_object.refs = 1;
++   memset(buffer_object.bytes, 0xcc, sizeof(buffer_object.bytes));
++   *out = &buffer_object;
++   return create_fail ? NPT_E_FAIL : NPT_S_OK;
++}
++static HRESULT NPT_STDMETHODCALLTYPE map_buffer(void *self, UINT subresource,
++   const D3D12_RANGE *range, void **out)
++{
++   assert(self == &buffer_object && buffer_object.refs && !subresource);
++   assert(range && !range->Begin && (range->End == 0 || range->End == 64));
++   maps++;
++   *out = map_null ? NULL : buffer_object.bytes;
++   return map_fail ? NPT_E_FAIL : NPT_S_OK;
++}
++static void NPT_STDMETHODCALLTYPE unmap_buffer(void *self, UINT subresource,
++   const D3D12_RANGE *range)
++{
++   assert(self == &buffer_object && buffer_object.refs && !subresource);
++   assert(range && !range->Begin && (range->End == 0 || range->End == 64));
++   unmaps++;
++}
++static D3D12_GPU_VIRTUAL_ADDRESS NPT_STDMETHODCALLTYPE gpu_va(void *self)
++{ assert(self == &buffer_object || self == &alias_object); return 0x12340000; }
++static void initialize(struct npt_context *ctx)
++{
++   memset(ctx, 0, sizeof(*ctx));
++   assert(mtx_init(&ctx->object_mutex, mtx_plain) == thrd_success);
++   list_inithead(&ctx->rings); list_inithead(&ctx->deferred_releases);
++   list_inithead(&ctx->async_create.queue);
++   list_inithead(&ctx->event_pending_arms); list_inithead(&ctx->event_pending_fences);
++   for (unsigned index = 0; index < ARRAY_SIZE(ctx->gate_ring); index++) {
++#if defined(__linux__)
++      ctx->gate_ring[index].fd = -1;
++#elif !defined(__APPLE__)
++      ctx->gate_ring[index].read_fd = ctx->gate_ring[index].write_fd = -1;
++#endif
++   }
++   ctx->object_table = _mesa_hash_table_create(NULL, hash_id, equal_id);
++   ctx->identity_table = _mesa_pointer_hash_table_create(NULL);
++   assert(ctx->object_table && ctx->identity_table);
++}
++static void clear_objects(struct npt_context *ctx)
++{
++   if (buffer_object.refs) {
++      npt_context_unregister_object(ctx, 22);
++      assert(release(&buffer_object) == 0);
++   }
++   if (device_object.refs) {
++      npt_context_unregister_object(ctx, 11);
++      assert(release(&device_object) == 0);
++   }
++   assert(!ctx->object_table->entries && !ctx->identity_table->entries);
++}
++static void finish(struct npt_context *ctx)
++{
++   clear_objects(ctx);
++   _mesa_hash_table_destroy(ctx->object_table, NULL);
++   _mesa_hash_table_destroy(ctx->identity_table, NULL);
++   mtx_destroy(&ctx->object_mutex);
++}
++static void production_create(struct npt_context *ctx, D3D12_HEAP_PROPERTIES *heap,
++   D3D12_RESOURCE_DESC *desc, D3D12_HEAP_FLAGS flags,
++   D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear)
++{
++   struct npt_dispatch_context dispatch = { .data = ctx };
++   void *object = NULL;
++   struct npt_command_D3D12CreateDevice device_args = {
++      .MinimumFeatureLevel = 0xb000, .riid = &NPT_IID_ID3D12Device,
++      .ppDevice = &object, ._guest_id_ppDevice = 11,
++   };
++   assert(npt_override_D3D12CreateDevice(&dispatch, &device_args) == NPT_S_OK);
++   object = NULL;
++   struct npt_command_ID3D12Device_CreateCommittedResource args = {
++      ._self = &device_object, .pHeapProperties = heap, .HeapFlags = flags,
++      .pDesc = desc, .InitialResourceState = state, .pOptimizedClearValue = clear,
++      .riidResource = &NPT_IID_ID3D12Resource, .ppvResource = &object,
++      ._guest_id_ppvResource = 22,
++   };
++   assert(npt_override_ID3D12Device_CreateCommittedResource(&dispatch, &args,
++      create_buffer) == NPT_S_OK);
++   assert(object == &buffer_object);
++   npt_context_register_object(ctx, 22, object, NPT_OBJECT_TYPE_ID3D12RESOURCE);
++}
++static void check_bytes(void)
++{
++   void *mapped = NULL;
++   D3D12_RANGE range = {0, 64};
++   assert(map_buffer(&buffer_object, 0, &range, &mapped) == NPT_S_OK);
++   for (unsigned index = 0; index < 64; index++)
++      assert(((uint8_t *)mapped)[index] == (uint8_t)(index * 7 + 3));
++   range.End = 0;
++   unmap_buffer(&buffer_object, 0, &range);
++}
++static void reject_export(struct npt_context *ctx, int expected)
++{
++   FILE *file = tmpfile(); assert(file);
++   assert(npt_context_export_creations(ctx, file, 123) == expected);
++   assert(ftell(file) == 0); fclose(file);
++}
++static void payload_limits(void)
++{
++   struct npt_creation_record records[6] = {
++      { .id = 1, .kind = NPT_CREATION_DEVICE12_DEFAULT, .object_type = 1 },
++   };
++   for (unsigned index = 1; index < ARRAY_SIZE(records); index++) {
++      records[index] = (struct npt_creation_record) {
++         .id = index + 1, .parent_id = 1, .kind = NPT_CREATION_BUFFER12,
++         .object_type = 2, .argument = NPT_CREATION_MAX_PAYLOAD,
++         .flags = D3D12_HEAP_TYPE_UPLOAD,
++         .payload_size = NPT_CREATION_MAX_PAYLOAD, .payload = (uint8_t *)"",
++      };
++   }
++   FILE *file = tmpfile(); assert(file);
++   assert(npt_creation_write(file, 123, records, 6) == E2BIG && !ftell(file));
++   records[1].payload_size++;
++   records[1].argument++;
++   assert(npt_creation_write(file, 123, records, 2) == E2BIG && !ftell(file));
++   records[1].payload_size = 1;
++   records[1].argument = 2;
++   assert(npt_creation_write(file, 123, records, 2) == EINVAL && !ftell(file));
++   fclose(file);
++}
++static void malformed(FILE *archive)
++{
++   uint8_t bytes[216];
++   rewind(archive);
++   assert(fread(bytes, 1, sizeof(bytes), archive) == sizeof(bytes));
++   for (unsigned size = 0; size < sizeof(bytes); size++) {
++      FILE *file = tmpfile(); assert(file);
++      assert(fwrite(bytes, 1, size, file) == size); rewind(file);
++      struct npt_creation_record *records = NULL; uint32_t count = 99;
++      assert(npt_creation_read(file, 123, &records, &count));
++      assert(!records && !count); fclose(file);
++   }
++   for (unsigned index = 0; index < sizeof(bytes); index++) {
++      bytes[index] ^= 0x80;
++      FILE *file = tmpfile(); assert(file);
++      assert(fwrite(bytes, 1, sizeof(bytes), file) == sizeof(bytes)); rewind(file);
++      struct npt_creation_record *records = NULL; uint32_t count = 99;
++      assert(npt_creation_read(file, 123, &records, &count));
++      assert(!records && !count); fclose(file);
++      bytes[index] ^= 0x80;
++   }
++}
++int main(int argc, char **argv)
++{
++   assert(argc == 2 || argc == 3);
++   device_vtable[0] = buffer_vtable[0] = (void *)query;
++   device_vtable[1] = buffer_vtable[1] = (void *)addref;
++   device_vtable[2] = buffer_vtable[2] = (void *)release;
++   device_vtable[NPT_VTBL_ID3D12Device_CreateCommittedResource] = (void *)create_buffer;
++   buffer_vtable[NPT_VTBL_ID3D12Resource_Map] = (void *)map_buffer;
++   buffer_vtable[NPT_VTBL_ID3D12Resource_Unmap] = (void *)unmap_buffer;
++   device_object.vtable = device_vtable;
++   buffer_object.vtable = alias_object.vtable = buffer_vtable;
++   library.pfn_D3D12CreateDevice = create_device;
++   struct npt_context ctx; initialize(&ctx);
++   payload_limits();
++   if (argc == 3) {
++      FILE *file = fopen(argv[1], "rb"); assert(file);
++      assert(!npt_context_import_creations(&ctx, file, 123)); fclose(file);
++      assert(device_creates == 1 && buffer_creates == 1);
++      check_bytes(); finish(&ctx); return 0;
++   }
++   for (unsigned heap_type = D3D12_HEAP_TYPE_UPLOAD;
++        heap_type <= D3D12_HEAP_TYPE_READBACK; heap_type++) {
++      D3D12_HEAP_PROPERTIES heap = { .Type = heap_type,
++         .CreationNodeMask = 1, .VisibleNodeMask = 1 };
++      D3D12_RESOURCE_DESC desc = { .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
++         .Width = 64, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
++         .SampleDesc = { .Count = 1 }, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
++      D3D12_RESOURCE_STATES state = heap_type == D3D12_HEAP_TYPE_UPLOAD ?
++         D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST;
++      production_create(&ctx, &heap, &desc, 0, state, NULL);
++      void *mapped = NULL;
++      D3D12_RANGE range = {0, 0};
++      assert(map_buffer(&buffer_object, 0, &range, &mapped) == NPT_S_OK);
++      for (unsigned index = 0; index < 64; index++)
++         ((uint8_t *)mapped)[index] = (uint8_t)(index * 7 + 3);
++      range.End = 64;
++      unmap_buffer(&buffer_object, 0, &range);
++      FILE *file = fopen(argv[1], "w+b"); assert(file);
++      assert(!npt_context_export_creations(&ctx, file, 123));
++      assert(ftell(file) == 216); assert(!fflush(file));
++      malformed(file);
++      pid_t child = fork(); assert(child >= 0);
++      if (!child) { execl(argv[0], argv[0], argv[1], "read", (char *)NULL); _exit(127); }
++      int status; assert(waitpid(child, &status, 0) == child);
++      assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++      clear_objects(&ctx);
++      memset(buffer_object.bytes, 0, 64);
++      rewind(file); assert(!npt_context_import_creations(&ctx, file, 123));
++      check_bytes();
++      map_fail = true; reject_export(&ctx, EIO); map_fail = false;
++      map_null = true; reject_export(&ctx, EIO); map_null = false;
++      buffer_vtable[NPT_VTBL_ID3D12Resource_Unmap] = NULL;
++      reject_export(&ctx, ENOSYS);
++      buffer_vtable[NPT_VTBL_ID3D12Resource_Unmap] = (void *)unmap_buffer;
++      struct list_head ring; list_addtail(&ring, &ctx.rings);
++      unsigned before = maps; reject_export(&ctx, EBUSY); assert(maps == before);
++      list_del(&ring);
++      struct npt_dispatch_context dispatch = { .data = &ctx };
++      struct npt_command_ID3D12Resource_GetGPUVirtualAddress args = { ._self = &alias_object };
++      assert(npt_override_ID3D12Resource_GetGPUVirtualAddress(&dispatch, &args, gpu_va));
++      reject_export(&ctx, ENOTSUP);
++      clear_objects(&ctx);
++      production_create(&ctx, &heap, &desc, 0, state, NULL);
++      range.End = 64;
++      struct npt_command_ID3D12Resource_Map map_args = {
++         ._self = &buffer_object, .pReadRange = &range, .ppData = &mapped,
++      };
++      assert(npt_override_ID3D12Resource_Map(&dispatch, &map_args, map_buffer) == NPT_S_OK);
++      reject_export(&ctx, ENOTSUP);
++      struct npt_command_ID3D12Resource_Unmap unmap_args = {
++         ._self = &buffer_object, .pWrittenRange = &range,
++      };
++      npt_override_ID3D12Resource_Unmap(&dispatch, &unmap_args, unmap_buffer);
++      reject_export(&ctx, ENOTSUP);
++      clear_objects(&ctx);
++      for (unsigned failure = 0; failure < 3; failure++) {
++         map_fail = failure == 0; map_null = failure == 1; create_fail = failure == 2;
++         rewind(file); assert(npt_context_import_creations(&ctx, file, 123) == EIO);
++         assert(!ctx.object_table->entries && !ctx.identity_table->entries);
++         assert(!device_object.refs && !buffer_object.refs);
++      }
++      map_fail = map_null = create_fail = false;
++      fclose(file);
++      for (unsigned invalid = 0; invalid < 9; invalid++) {
++         D3D12_RESOURCE_DESC unsupported = desc;
++         D3D12_HEAP_PROPERTIES bad_heap = heap;
++         D3D12_CLEAR_VALUE clear = {0};
++         if (invalid == 0) unsupported.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++         if (invalid == 1) unsupported.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
++         if (invalid == 2) unsupported.Alignment = 65536;
++         if (invalid == 3) unsupported.Width = NPT_CREATION_MAX_PAYLOAD + 1u;
++         if (invalid == 4) bad_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
++         if (invalid == 5) bad_heap.VisibleNodeMask = 2;
++         production_create(&ctx, &bad_heap, &unsupported,
++            invalid == 6 ? D3D12_HEAP_FLAG_SHARED : 0,
++            invalid == 7 ? D3D12_RESOURCE_STATE_COMMON : state,
++            invalid == 8 ? &clear : NULL);
++         reject_export(&ctx, ENOTSUP);
++         clear_objects(&ctx);
++      }
++   }
++   finish(&ctx);
++   puts("Neptune production buffer COM Create/Map mutation/export/exec import/Map bytes, CRC, limits and rollback passed");
++   return 0;
++}
+--- /dev/null
++++ b/tests/run_npt_creation_buffer_test.sh
+@@ -0,0 +1,16 @@
++#!/bin/sh
++set -eu
++build=$(realpath "$1")
++root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT HUP INT TERM
++cd "$root"
++${CC:-cc} ${CFLAGS:-} -std=gnu11 -DHAVE_TIMESPEC_GET -DHAVE_CONFIG_H -imacros "$build/config.h" \
++ -ffunction-sections -fdata-sections \
++ -I"$build" -I"$build/src" -Isrc -Isrc/mesa -Isrc/mesa/compat \
++ -Isrc/mesa/pipe -Isrc/gallium/include -Isrc/gallium/auxiliary \
++ -Isrc/neptune -Isubprojects/directx-native/include \
++ tests/npt_creation_buffer_test.c src/neptune/npt_context.c \
++ src/neptune/npt_creation.c src/mesa/util/hash_table.c src/mesa/util/ralloc.c \
++ src/mesa/util/u_debug.c -pthread -Wl,--gc-sections -o "$out/test"
++"$out/test" "$out/archive"
+--- /dev/null
++++ b/tests/npt_proxy_control_test.c
+@@ -0,0 +1,95 @@
++/* SPDX-License-Identifier: MIT
++ * Exercise production proxy context control and socket transport against a real
++ * SOCK_SEQPACKET mock worker. No renderer/backend/GPU initialization required.
++ */
++#include <assert.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include "proxy/proxy_context.h"
++#include "server/render_protocol.h"
++#include "virtgpu_drm.h"
++
++void proxy_log(const char *fmt, ...) { (void)fmt; }
++
++struct worker {
++   int socket, source_fd, import, error, reply_size;
++};
++
++static void *mock_worker(void *arg)
++{
++   struct worker *w = arg;
++   unsigned char bytes[sizeof(struct render_context_op_creation_request) + 1];
++   union { struct cmsghdr align; char data[CMSG_SPACE(2 * sizeof(int))]; } control;
++   memset(&control, 0, sizeof(control));
++   struct iovec iov = { bytes, sizeof(bytes) };
++   struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
++      .msg_control = control.data, .msg_controllen = sizeof(control.data) };
++   assert(recvmsg(w->socket, &msg, 0) == sizeof(struct render_context_op_creation_request));
++   assert(!(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
++   struct render_context_op_creation_request expected;
++   memset(&expected, 0, sizeof(expected));
++   expected.header.op = w->import ? RENDER_CONTEXT_OP_IMPORT_CREATIONS :
++                                    RENDER_CONTEXT_OP_EXPORT_CREATIONS;
++   expected.protocol_tag = UINT64_C(0x123456789abcdef0);
++   assert(!memcmp(bytes, &expected, sizeof(expected))); /* includes padding */
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   assert(cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS);
++   assert(cmsg->cmsg_len == CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&msg, cmsg));
++   int fd;
++   memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
++   struct stat a, b;
++   assert(!fstat(fd, &a) && !fstat(w->source_fd, &b));
++   assert(a.st_dev == b.st_dev && a.st_ino == b.st_ino);
++   assert(write(fd, "worker", 6) == 6); /* proves identity and shared offset */
++   close(fd);
++   struct render_context_op_creation_reply reply = { .error = w->error };
++   assert(send(w->socket, &reply, w->reply_size, 0) == w->reply_size);
++   return NULL;
++}
++
++int main(void)
++{
++   signal(SIGPIPE, SIG_IGN);
++   int sockets[2];
++   assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets));
++   struct proxy_context ctx = { .capset_id = VIRTGPU_DRM_CAPSET_NEPTUNE,
++                                .fence_socket_fd = -1 };
++   proxy_socket_init(&ctx.socket, sockets[0]);
++   FILE *archive = tmpfile();
++   assert(archive);
++   int fd = fileno(archive);
++   const int errors[] = { 0, EBUSY, ENOTSUP, EPROTO, EINVAL, EIO, -EINVAL };
++   for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]) + 1; i++) {
++      assert(lseek(fd, 0, SEEK_SET) == 0);
++      struct worker w = { sockets[1], fd, i % 2,
++         i < sizeof(errors) / sizeof(errors[0]) ? errors[i] : 0,
++         i < sizeof(errors) / sizeof(errors[0]) ? (int)sizeof(int32_t) : 1 };
++      pthread_t thread;
++      assert(!pthread_create(&thread, NULL, mock_worker, &w));
++      int ret = proxy_context_neptune_creation_control(&ctx.base, w.import,
++                                            UINT64_C(0x123456789abcdef0), fd);
++      assert(ret == (w.reply_size == 1 ? EIO : w.error < 0 ? EPROTO : w.error));
++      assert(!pthread_join(thread, NULL));
++      assert(lseek(fd, 0, SEEK_CUR) == 6 && fcntl(fd, F_GETFD) >= 0);
++   }
++   ctx.fence_socket_fd = 99;
++   assert(proxy_context_neptune_creation_control(&ctx.base, false, 1, fd) == EBUSY);
++   ctx.fence_socket_fd = -1;
++   ctx.capset_id = VIRTGPU_DRM_CAPSET_VENUS;
++   assert(proxy_context_neptune_creation_control(&ctx.base, false, 1, fd) == ENOTSUP);
++   ctx.capset_id = VIRTGPU_DRM_CAPSET_NEPTUNE;
++   assert(proxy_context_neptune_creation_control(&ctx.base, false, 1, -1) == EBADF);
++   char byte;
++   assert(recv(sockets[1], &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
++   close(sockets[1]);
++   assert(proxy_context_neptune_creation_control(&ctx.base, false, 1, fd) == EIO);
++   proxy_socket_fini(&ctx.socket);
++   fclose(archive);
++   puts("proxy control: exact request bytes/SCM_RIGHTS/shared fd/errno/rejections/disconnect passed");
++   return 0;
++}
+--- /dev/null
++++ b/tests/run_npt_proxy_control_test.sh
+@@ -0,0 +1,14 @@
++#!/bin/sh
++# Real proxy context + socket transport, mock worker, no GPU/backend required.
++set -eu
++root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT HUP INT TERM
++printf '%s\n' '#define HAVE_TIMESPEC_GET 1' '#define HAVE_ENDIAN_H 1' '#define HAVE_PTHREAD 1' '#define ENABLE_RENDER_SERVER 1' '#define HAVE_FUNC_ATTRIBUTE_UNUSED 1' '#define HAVE_STRUCT_TIMESPEC 1' > "$out/config.h"
++printf '%s\n' '#define VIRGL_VERSION_MAJOR 1' > "$out/virgl-version.h"
++${CC:-cc} ${CFLAGS:-} -std=gnu11 -D_GNU_SOURCE -ffunction-sections -fdata-sections \
++   -Wall -Wextra -include "$out/config.h" -I"$out" -I"$root" -I"$root/src" -I"$root/src/mesa" \
++   -I"$root/src/mesa/compat" -I"$root/src/drm/drm-uapi" \
++   "$root/tests/npt_proxy_control_test.c" "$root/src/proxy/proxy_context.c" \
++   "$root/src/proxy/proxy_socket.c" -Wl,--gc-sections -pthread -o "$out/test"
++"$out/test"
+--- /dev/null
++++ b/src/neptune/npt_creation.c
+@@ -0,0 +1,325 @@
++/* SPDX-License-Identifier: MIT */
++#include "npt_creation.h"
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++
++/* Fixed byte encoding, never fwrite a native struct (padding/ABI). */
++static void put(uint8_t *p, uint64_t v, unsigned n)
++{
++   for (unsigned i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));
++}
++static uint64_t get(const uint8_t *p, unsigned n)
++{
++   uint64_t v = 0;
++   for (unsigned i = 0; i < n; i++) v |= (uint64_t)p[i] << (8 * i);
++   return v;
++}
++int npt_creation_validate_buffer11(const struct npt_creation_record *r)
++{
++   if (!r || r->kind != NPT_CREATION_BUFFER11 || !r->argument || r->flags ||
++       r->argument > NPT_CREATION_MAX_PAYLOAD - NPT_CREATION_BUFFER11_DESC_SIZE ||
++       r->payload_size != r->argument + NPT_CREATION_BUFFER11_DESC_SIZE ||
++       !r->payload) return EINVAL;
++   uint32_t width = get(r->payload, 4), usage = get(r->payload + 4, 4);
++   uint32_t bind = get(r->payload + 8, 4), cpu = get(r->payload + 12, 4);
++   if (width != r->argument || usage > 3 || (bind & ~15u) ||
++       get(r->payload + 16, 4) || get(r->payload + 20, 4) ||
++       ((bind & 4u) && (bind != 4 || (width & 15u)))) return EINVAL;
++   if (usage <= 1) return cpu ? EINVAL : 0; /* DEFAULT/IMMUTABLE */
++   if (usage == 2) return cpu == 0x10000u ? 0 : EINVAL; /* DYNAMIC */
++   return !bind && cpu && !(cpu & ~0x30000u) ? 0 : EINVAL; /* STAGING */
++}
++int npt_creation_validate_shader11(const struct npt_creation_record *r)
++{
++   if (!r || (r->kind != NPT_CREATION_VERTEX_SHADER11 &&
++              r->kind != NPT_CREATION_PIXEL_SHADER11) || r->flags ||
++       r->argument != r->payload_size || !r->payload || r->payload_size < 32 ||
++       r->payload_size > NPT_CREATION_MAX_PAYLOAD ||
++       memcmp(r->payload, "DXBC", 4) || get(r->payload + 20, 4) != 1 ||
++       get(r->payload + 24, 4) != r->payload_size) return EINVAL;
++   uint32_t chunks = get(r->payload + 28, 4);
++   if (!chunks || chunks > (r->payload_size - 32) / 4) return EINVAL;
++   for (uint32_t i = 0; i < chunks; i++) {
++      uint64_t offset = get(r->payload + 32 + i * 4, 4);
++      if (offset < 32 + chunks * 4 || offset + 8 > r->payload_size ||
++          get(r->payload + offset + 4, 4) > r->payload_size - offset - 8)
++         return EINVAL;
++   }
++   return 0;
++}
++int npt_creation_validate_context11(const struct npt_creation_record *r)
++{
++   if (!r || r->kind != NPT_CREATION_CONTEXT11_IMMEDIATE ||
++       r->argument || r->flags) return EINVAL;
++   if (!r->payload_size) return 0; /* Old pristine contexts. */
++   if (!r->payload || r->payload_size != NPT_CREATION_CONTEXT11_STATE_SIZE ||
++       get(r->payload, 4) != 1 || get(r->payload + 12, 4)) return EINVAL;
++   uint32_t topology = get(r->payload + 4, 4), count = get(r->payload + 8, 4);
++   if ((topology != 0 && topology != 4) || count > 16) return EINVAL;
++   for (uint32_t i = 0; i < 16 * 6; i++) {
++      uint32_t bits = get(r->payload + 40 + i * 4, 4);
++      float value; memcpy(&value, &bits, 4);
++      if (i >= count * 6) { if (bits) return EINVAL; continue; }
++      unsigned field = i % 6;
++      if (!isfinite(value) || (field < 2 && (value < -32768 || value > 32767)) ||
++          ((field == 2 || field == 3) && (value < 0 || value > 32767)) ||
++          (field >= 4 && (value < 0 || value > 1))) return EINVAL;
++      if (field == 5) {
++         uint32_t minimum = get(r->payload + 40 + (i-1)*4, 4);
++         float min_value; memcpy(&min_value, &minimum, 4);
++         if (value < min_value) return EINVAL;
++      }
++   }
++   return 0;
++}
++static int validate(const struct npt_creation_record *r, uint32_t count)
++{
++   if (count > NPT_CREATION_MAX_RECORDS || (count && !r)) return EINVAL;
++   uint64_t total = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      if (!r[i].id || !r[i].object_type) return EINVAL;
++      if (r[i].payload_size > NPT_CREATION_MAX_PAYLOAD) return E2BIG;
++      total += r[i].payload_size;
++      if (total > NPT_CREATION_MAX_TOTAL_PAYLOAD) return E2BIG;
++      if ((r[i].payload_size && !r[i].payload) ||
++          (r[i].kind != NPT_CREATION_BUFFER12 &&
++           r[i].kind != NPT_CREATION_BUFFER11 &&
++           r[i].kind != NPT_CREATION_VERTEX_SHADER11 &&
++           r[i].kind != NPT_CREATION_PIXEL_SHADER11 &&
++           r[i].kind != NPT_CREATION_CONTEXT11_IMMEDIATE &&
++           r[i].kind != NPT_CREATION_TEXTURE2D11 && r[i].payload_size)) return EINVAL;
++      for (uint32_t j = 0; j < i; j++)
++         if (r[j].id == r[i].id) return EINVAL;
++      switch (r[i].kind) {
++      case NPT_CREATION_FACTORY1:
++         if (r[i].parent_id || r[i].argument || r[i].flags) return EINVAL;
++         break;
++      case NPT_CREATION_DEVICE12_DEFAULT:
++         if (r[i].parent_id || r[i].flags || r[i].argument > UINT32_MAX)
++            return EINVAL;
++         break;
++      case NPT_CREATION_DEVICE11_DEFAULT:
++         if (r[i].parent_id || (r[i].flags & ~0x20u) ||
++             (r[i].argument != 0xb000 && r[i].argument != 0xb100)) return EINVAL;
++         break;
++      case NPT_CREATION_BUFFER11:
++      case NPT_CREATION_TEXTURE2D11:
++      case NPT_CREATION_VERTEX_SHADER11:
++      case NPT_CREATION_PIXEL_SHADER11:
++      case NPT_CREATION_CONTEXT11_IMMEDIATE: {
++         if (r[i].kind == NPT_CREATION_BUFFER11) {
++            if (npt_creation_validate_buffer11(&r[i])) return EINVAL;
++         } else if (r[i].kind == NPT_CREATION_TEXTURE2D11) {
++            if (npt_creation_validate_texture2d11(&r[i])) return EINVAL;
++         } else if (r[i].kind == NPT_CREATION_CONTEXT11_IMMEDIATE) {
++            if (npt_creation_validate_context11(&r[i])) return EINVAL;
++            if (r[i].payload_size)
++               for (unsigned ref = 0; ref < 3; ref++) {
++                  uint64_t id = get(r[i].payload + 16 + ref*8, 8);
++                  if (!id) continue;
++                  uint32_t expected = ref == 0 ? NPT_CREATION_VERTEX_SHADER11 :
++                     ref == 1 ? NPT_CREATION_PIXEL_SHADER11 : NPT_CREATION_RENDER_TARGET11;
++                  uint32_t j;
++                  for (j = 0; j < i; j++) if (r[j].id == id && r[j].kind == expected) break;
++                  if (j == i) return EINVAL;
++                  uint64_t device = r[j].parent_id;
++                  if (ref == 2) {
++                     uint32_t texture;
++                     for (texture = 0; texture < j; texture++)
++                        if (r[texture].id == device) break;
++                     if (texture == j) return EINVAL;
++                     device = r[texture].parent_id;
++                  }
++                  if (device != r[i].parent_id) return EINVAL;
++               }
++         } else if (npt_creation_validate_shader11(&r[i])) return EINVAL;
++         uint32_t j;
++         for (j = 0; j < i; j++)
++            if (r[j].id == r[i].parent_id &&
++                r[j].kind == NPT_CREATION_DEVICE11_DEFAULT) break;
++         if (j == i) return EINVAL;
++         break;
++      }
++      case NPT_CREATION_RENDER_TARGET11: {
++         if (r[i].argument || r[i].flags) return EINVAL;
++         uint32_t j;
++         for (j = 0; j < i; j++)
++            if (r[j].id == r[i].parent_id && r[j].kind == NPT_CREATION_TEXTURE2D11) break;
++         if (j == i || !(get(r[j].payload + 32, 4) & 0x20u)) return EINVAL;
++         break;
++      }
++      case NPT_CREATION_BUFFER12:
++         if (!r[i].argument || r[i].argument != r[i].payload_size ||
++             (r[i].flags != 2 && r[i].flags != 3)) return EINVAL;
++         __attribute__((fallthrough));
++      case NPT_CREATION_FENCE12: {
++         uint32_t j;
++         for (j = 0; j < i; j++)
++            if (r[j].id == r[i].parent_id &&
++                r[j].kind == NPT_CREATION_DEVICE12_DEFAULT) break;
++         if (j == i) return EINVAL;
++         break;
++      }
++      default: return ENOTSUP;
++      }
++   }
++   return 0;
++}
++int npt_creation_validate_texture2d11(const struct npt_creation_record *r)
++{
++   if (!r || r->kind != NPT_CREATION_TEXTURE2D11 || r->flags ||
++       !r->payload || r->payload_size < NPT_CREATION_TEXTURE2D11_DESC_SIZE ||
++       r->payload_size > NPT_CREATION_MAX_PAYLOAD) return EINVAL;
++   const uint8_t *p = r->payload;
++   uint32_t width = get(p, 4), height = get(p+4, 4), format = get(p+16, 4);
++   uint32_t usage = get(p+28, 4), bind = get(p+32, 4), cpu = get(p+36, 4);
++   /* First texture subset: one 32-bit color subresource, no MSAA/external use.
++    * No compressed, depth/typeless, tiled, multiplanar or generated mip data. */
++   if (!width || !height || width > 4096 || height > 4096 ||
++       get(p+8,4) != 1 || get(p+12,4) != 1 ||
++       (format != 28 && format != 29 && format != 87 && format != 91) ||
++       get(p+20,4) != 1 || get(p+24,4) || usage > 3 ||
++       (bind & ~0xa8u) || get(p+40,4)) return EINVAL;
++   uint64_t size = (uint64_t)width * height * 4;
++   if (size != r->argument || size + NPT_CREATION_TEXTURE2D11_DESC_SIZE != r->payload_size)
++      return EINVAL;
++   if (usage <= 1) return cpu || (usage == 1 && (bind & 0xa0u)) ? EINVAL : 0;
++   if (usage == 2) return cpu == 0x10000u && !(bind & 0xa0u) ? 0 : EINVAL;
++   return !bind && cpu && !(cpu & ~0x30000u) ? 0 : EINVAL;
++}
++int npt_creation_replay(const struct npt_creation_record *r, uint32_t count,
++                        const struct npt_creation_replay_callbacks *callbacks,
++                        void *cookie)
++{
++   if (!callbacks || !callbacks->create || !callbacks->destroy) return EINVAL;
++   int err = validate(r, count);
++   if (err || !count) return err;
++   void **objects = calloc(count, sizeof(*objects));
++   if (!objects) return ENOMEM;
++   uint32_t created = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      void *parent = NULL;
++      if (r[i].parent_id) {
++         /* validate established that this is an earlier device record. */
++         for (uint32_t j = 0; j < i; j++)
++            if (r[j].id == r[i].parent_id) { parent = objects[j]; break; }
++      }
++      err = callbacks->create(&r[i], parent, &objects[i], cookie);
++      if (!err && !objects[i]) err = EINVAL;
++      if (err) {
++         if (objects[i]) callbacks->destroy(&r[i], objects[i], cookie);
++         while (created) {
++            created--;
++            callbacks->destroy(&r[created], objects[created], cookie);
++         }
++         break;
++      }
++      created++;
++   }
++   free(objects);
++   return err;
++}
++static uint32_t crc_bytes(uint32_t crc, const uint8_t *bytes, uint32_t size)
++{
++   for (uint32_t index = 0; index < size; index++) {
++      crc ^= bytes[index];
++      for (unsigned bit = 0; bit < 8; bit++)
++         crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
++   }
++   return crc;
++}
++
++void npt_creation_free(struct npt_creation_record *records, uint32_t count)
++{
++   if (records)
++      for (uint32_t index = 0; index < count; index++) free(records[index].payload);
++   free(records);
++}
++
++int npt_creation_write(FILE *f, uint64_t tag,
++                       const struct npt_creation_record *r, uint32_t count)
++{
++   if (!f || !tag) return EINVAL;
++   int err = validate(r, count);
++   if (err) return err;
++   uint8_t h[24] = {'N','P','T','C','R','E','A','T'};
++   uint32_t version = 1;
++   for (uint32_t index = 0; index < count; index++)
++      if (r[index].payload_size) version = 2;
++   put(h + 8, version, 4); put(h + 12, count, 4); put(h + 16, tag, 8);
++   if (fwrite(h, 1, sizeof(h), f) != sizeof(h)) return EIO;
++   for (uint32_t i = 0; i < count; i++) {
++      uint8_t b[64] = {0};
++      put(b, r[i].id, 8); put(b + 8, r[i].parent_id, 8);
++      put(b + 16, r[i].kind, 4); put(b + 20, r[i].object_type, 4);
++      memcpy(b + 24, r[i].iid, 16);
++      put(b + 40, r[i].argument, 8); put(b + 48, r[i].flags, 4);
++      size_t size = version == 2 ? 64 : 56;
++      if (version == 2) {
++         put(b + 52, r[i].payload_size, 4);
++         uint32_t crc = crc_bytes(UINT32_MAX, b, 56);
++         crc = crc_bytes(crc, r[i].payload, r[i].payload_size);
++         put(b + 56, ~crc, 4);
++      }
++      if (fwrite(b, 1, size, f) != size ||
++          (r[i].payload_size && fwrite(r[i].payload, 1, r[i].payload_size, f) !=
++           r[i].payload_size)) return EIO;
++   }
++   return ferror(f) ? EIO : 0;
++}
++int npt_creation_read(FILE *f, uint64_t tag,
++                      struct npt_creation_record **records, uint32_t *count)
++{
++   if (!records || !count) return EINVAL;
++   *records = NULL; *count = 0;
++   if (!f || !tag) return EINVAL;
++   uint8_t h[24];
++   if (fread(h, 1, sizeof(h), f) != sizeof(h)) return EIO;
++   uint32_t version = (uint32_t)get(h + 8, 4);
++   if (memcmp(h, "NPTCREAT", 8) || (version != 1 && version != 2) ||
++       get(h + 16, 8) != tag) return ENOTSUP;
++   uint32_t n = (uint32_t)get(h + 12, 4);
++   if (n > NPT_CREATION_MAX_RECORDS) return E2BIG;
++   struct npt_creation_record *r = n ? calloc(n, sizeof(*r)) : NULL;
++   if (n && !r) return ENOMEM;
++   int err = 0;
++   uint64_t total = 0;
++   for (uint32_t i = 0; i < n; i++) {
++      uint8_t b[64] = {0};
++      size_t size = version == 2 ? 64 : 56;
++      if (fread(b, 1, size, f) != size) { err = EIO; goto fail; }
++      if ((version == 1 && get(b + 52, 4)) || get(b + 60, 4)) {
++         err = ENOTSUP; goto fail;
++      }
++      if (version == 2) {
++         r[i].payload_size = (uint32_t)get(b + 52, 4);
++         total += r[i].payload_size;
++         if (r[i].payload_size > NPT_CREATION_MAX_PAYLOAD ||
++             total > NPT_CREATION_MAX_TOTAL_PAYLOAD) { err = E2BIG; goto fail; }
++         if (r[i].payload_size) {
++            r[i].payload = malloc(r[i].payload_size);
++            if (!r[i].payload) { err = ENOMEM; goto fail; }
++            if (fread(r[i].payload, 1, r[i].payload_size, f) != r[i].payload_size) {
++               err = EIO; goto fail;
++            }
++         }
++         uint32_t crc = crc_bytes(UINT32_MAX, b, 56);
++         crc = crc_bytes(crc, r[i].payload, r[i].payload_size);
++         if ((uint32_t)get(b + 56, 4) != ~crc) { err = EINVAL; goto fail; }
++      }
++      r[i].id = get(b, 8); r[i].parent_id = get(b + 8, 8);
++      r[i].kind = (uint32_t)get(b + 16, 4);
++      r[i].object_type = (uint32_t)get(b + 20, 4);
++      memcpy(r[i].iid, b + 24, 16);
++      r[i].argument = get(b + 40, 8);
++      r[i].flags = (uint32_t)get(b + 48, 4);
++   }
++   err = validate(r, n);
++   if (!err && (fgetc(f) != EOF || ferror(f))) err = EINVAL;
++   if (!err) { *records = r; *count = n; return 0; }
++fail:
++   npt_creation_free(r, n);
++   return err;
++}
+--- /dev/null
++++ b/src/neptune/npt_creation.h
+@@ -0,0 +1,91 @@
++/* SPDX-License-Identifier: MIT
++ * Restricted, pointer-free object creation archive. This is NOT a session
++ * snapshot: private fences, restricted resources and a D3D11 draw subset.
++ */
++#ifndef NPT_CREATION_H
++#define NPT_CREATION_H
++#include <stdint.h>
++#include <stdio.h>
++
++#define NPT_CREATION_MAX_RECORDS 4096u
++#define NPT_CREATION_FACTORY1 1u
++#define NPT_CREATION_DEVICE12_DEFAULT 2u
++#define NPT_CREATION_FENCE12 3u
++#define NPT_CREATION_BUFFER12 4u
++#define NPT_CREATION_DEVICE11_DEFAULT 5u
++#define NPT_CREATION_CONTEXT11_IMMEDIATE 6u
++#define NPT_CREATION_BUFFER11 7u
++#define NPT_CREATION_BUFFER11_DESC_SIZE 24u
++#define NPT_CREATION_TEXTURE2D11 8u
++#define NPT_CREATION_TEXTURE2D11_DESC_SIZE 44u
++#define NPT_CREATION_VERTEX_SHADER11 9u
++#define NPT_CREATION_PIXEL_SHADER11 10u
++#define NPT_CREATION_RENDER_TARGET11 11u
++#define NPT_CREATION_CONTEXT11_STATE_SIZE 424u
++#define NPT_CREATION_MAX_PAYLOAD (16u * 1024u * 1024u)
++#define NPT_CREATION_MAX_TOTAL_PAYLOAD (64u * 1024u * 1024u)
++
++/* iid uses canonical GUID byte order: Data1/2/3 little endian, then Data4.
++ * argument = minimum feature level, current fence value, or buffer byte width.
++ * flags = D3D12_FENCE_FLAGS or buffer heap type (UPLOAD=2, READBACK=3).
++ * parent_id names the creating device (a render view names its texture).
++ * D3D11 context payload stores logical IDs and a bounded viewport array.
++ * Shader payloads own the exact DXBC bytes. D3D12 buffer descriptors
++ * are canonical flags=0, row-major, single-node, initial GENERIC_READ/COPY_DEST.
++ * payload is an owned byte blob in decoded records; the serializer never
++ * writes its pointer. Release decoded arrays with npt_creation_free. */
++struct npt_creation_record {
++   uint64_t id, parent_id;
++   uint32_t kind, object_type;
++   uint8_t iid[16];
++   uint64_t argument;
++   uint32_t flags;
++   uint32_t payload_size;
++   uint8_t *payload;
++};
++
++void npt_creation_free(struct npt_creation_record *records, uint32_t count);
++/* BUFFER11 payload = six little-endian descriptor uint32s followed by bytes.
++ * Validates width/usage/bind/CPU flags and the exact bounded payload size. */
++int npt_creation_validate_buffer11(const struct npt_creation_record *record);
++int npt_creation_validate_texture2d11(const struct npt_creation_record *record);
++int npt_creation_validate_shader11(const struct npt_creation_record *record);
++int npt_creation_validate_context11(const struct npt_creation_record *record);
++
++/* Returns errno values. protocol_tag is an embedder-negotiated nonzero
++ * fingerprint of the exact Neptune protocol/type table/backend contract.
++ * Caller owns FILE and handles atomic replacement/fsync. Output is validated
++ * before any bytes are written. Read rejects unknown versions/kinds, duplicate
++ * ids, dangling/wrong-kind parents, cycles, truncation and trailing bytes.
++ * Records must be in dependency order. read allocates *records and blobs;
++ * caller releases both through npt_creation_free. v1 has no payload; v2 has
++ * per-record CRC32 and bounded variable payloads. Both versions are readable.
++ * On failure read leaves *records NULL and *count zero. */
++int npt_creation_write(FILE *file, uint64_t protocol_tag,
++                       const struct npt_creation_record *records, uint32_t count);
++int npt_creation_read(FILE *file, uint64_t protocol_tag,
++                      struct npt_creation_record **records, uint32_t *count);
++
++/* Internal creation replay, not GPU/session restore. Both callbacks are required.
++ * Validates the entire archive before invoking callbacks. create receives the
++ * opaque parent object (NULL for roots) and returns zero or an errno-style code;
++ * it must validate backend IID/type/kind compatibility before creating objects.
++ * Output starts NULL; successful create must produce a non-NULL owned object.
++ * On failure, any non-NULL output of the failing callback is destroyed first,
++ * then all previous objects in reverse creation order. The callback failure
++ * code is returned unchanged; a successful NULL output is rejected with EINVAL.
++ * On success objects remain owned by the embedder via cookie/create bookkeeping.
++ * destroy must undo all callback bookkeeping/guest-ID registration as well as
++ * release the object. Callbacks must not mutate records or callbacks, which
++ * remain valid until return. Only restricted buffer bytes/private fence values
++ * replay; no GPU submissions, bindings, external resources or queues replay. */
++struct npt_creation_replay_callbacks {
++   int (*create)(const struct npt_creation_record *record, void *parent,
++                 void **object, void *cookie);
++   void (*destroy)(const struct npt_creation_record *record, void *object,
++                   void *cookie);
++};
++int npt_creation_replay(const struct npt_creation_record *records, uint32_t count,
++                        const struct npt_creation_replay_callbacks *callbacks,
++                        void *cookie);
++#endif
+--- /dev/null
++++ b/src/neptune/CREATION_ARCHIVE.md
+@@ -0,0 +1,146 @@
++# Neptune restricted creation archive v1/v2
++
++## Direct COM CPU buffer subset
++
++Successful production `ID3D12Device::CreateCommittedResource` calls now record a
++restricted buffer creation, not just an empty object skeleton. Supported objects
++have the exact ID3D12Resource IID, private heap flags=0, UPLOAD or READBACK heap,
++UNKNOWN CPU page/memory-pool preferences, node masks=1, and canonical buffer
++parameters: alignment=0, nonzero Width, Height/DepthOrArraySize/MipLevels=1,
++UNKNOWN format, sample count=1/quality=0, ROW_MAJOR layout, resource flags=0,
++no clear value, initial GENERIC_READ (UPLOAD) or COPY_DEST (READBACK).
++These canonical parameters are regenerated on import; argument stores Width and
++flags stores heap type. No native descriptor padding or pointer is serialized.
++Noncanonical states, resource versions, custom/default heaps, textures, shared
++heaps and resources created through other entry points remain unsupported.
++
++Export calls the actual COM Resource::Map under object_mutex, copies the current
++Width bytes into an owned archive blob, then Unmap with an empty written range.
++It does not reuse initial data or a cached map. Import calls the actual parent
++Device::CreateCommittedResource, maps the new COM resource, writes all captured
++bytes, and Unmap with the full written range. A missing Map/Unmap method, Map
++failure, or successful Map returning NULL fails closed; replay rolls back all
++created COM objects and guest mappings. Live creation metadata owns no content
++blob and does not borrow decoded archive storage. `npt_creation_free` frees
++both decoded blobs and the record array.
++
++The production GetGPUVirtualAddress override irreversibly invalidates creation
++eligibility for every registered interface sharing the COM IUnknown identity,
++before forwarding the query. Resource Map/Unmap guest dispatch also permanently
++invalidates eligibility: a guest mapping is not captured as a host pointer, and
++Unmap never re-enables a previously exposed mapping. Capture/replay's internal
++COM Map calls do not use guest dispatch. No exposed GPU VA is restored or treated
++as valid. The serialized owner must exclude out-of-band direct COM calls throughout
++capture; bypassing renderer dispatch is not an eligible guest execution path.
++All existing strict no-rings/no-async/no-sync-maps/no-external-resource-table/
++no-pending-blobs/no-imported-heaps/no-feedback/no-queues checks remain unchanged.
++The supported COM buffers are not entries in the external virgl resource table.
++This is NOT full GPU state, session restore, pending work or binding persistence.
++Ordinary guest initialization through Map already invalidates this subset; the
++controlled direct-COM byte roundtrip proves the resource/content reconstruction
++foundation, not generally usable guest buffer or full resource migration.
++
++Archives containing buffers use version=2 with 64-byte records. The first 52
++bytes retain v1 fields; LE u32 payload_size at offset 52 is followed by LE u32
++CRC32 at 56 and reserved zero u32 at 60. Each record is immediately followed by
++its payload. CRC32 (IEEE reflected polynomial 0xedb88320, initial/final XOR all
++ones) covers record bytes 0..55 followed by the exact payload. Non-buffer records
++have zero payload. Buffers require payload_size=Width, at most 16 MiB each and
++64 MiB summed across the archive, with at most 4096 records. Bounds are checked
++before allocation; CRC, reserved bits, truncation and trailing bytes are rejected
++before replay. v1 remains readable and is still emitted for archives without
++buffers. v1 cannot represent buffer contents. A protocol/backend contract tag
++remains mandatory; CRC is corruption detection, not authentication.
++
++`tests/run_npt_creation_buffer_test.sh BUILD` links the production Create
++and GPU-VA overrides, context, serializer and Mesa tables to a mock COM backend.
++For both heap types it creates a resource, mutates bytes through Map, exports,
++execs a fresh process that creates new COM objects and checks all mapped bytes,
++then tests same-process replay, every truncated prefix and every single-byte
++corruption, unsupported descriptors/heap flags/states, missing methods,
++GPU-VA exposure, busy rings, and failing Create/Map rollback. ASan/UBSan run on
++the same test. These are CPU mock-COM tests, not physical GPU execution tests.
++
++## Earlier factory/device/fence subset
++
++This is a first-stage creation shadow, NOT a renderer/session snapshot and NOT
++full 3D save/restore. No guest wire command or existing protocol is changed.
++
++Successful production CreateDXGIFactory1, D3D12CreateDevice with NULL adapter,
++and ID3D12Device::CreateFence calls attach owned, pointer-free creation records
++to the guest object-table entry. Records retain guest ID, exact IID, object type,
++feature level or original fence creation value, fence flags, and parent device
++ID. Export queries each supported private flags=0 fence through the actual COM
++GetCompletedValue while holding object_mutex in the strictly idle subset. It
++writes the captured completed value to the archive copy; import passes that
++value as CreateFence InitialValue. UINT64_MAX (device removed), missing query
++method and shared/cross-adapter/non-monitored flags are rejected before output.
++The original in-memory creation record is not changed. Except for the restricted
++buffer bytes described above, contents, submissions, bindings, mappings, feedback,
++ring positions, resource imports and external handles are NOT captured. A factory created through CreateDXGIFactory or
++CreateDXGIFactory2, explicit adapter, getter, QI alias or other object kind is
++not covered and prevents a complete object-table export while live.
++
++npt_context_export_creations(ctx, FILE *, protocol_tag) is an INTERNAL renderer
++API. The caller must stop and drain every ring, async create and external
++context operation before calling and hold that quiescence until return.
++This function does not implement the quiescence handshake. It returns errno
++values and validates the whole live object set/dependency graph before writing.
++Failed or pending creates, missing records, multiple registrations, changed
++types, reused creation IDs, missing/released/ambiguous device dependencies,
++and >4096 records fail closed. An empty object table may export an empty archive.
++Released records are freed with their object-table entries. Dependencies are
++ordered before fence records. If the creator device guest ID has been released,
++export fails even if the backend internally retained it; no missing creation
++is invented.
++
++npt_creation_read(FILE *, protocol_tag, &records, &count) allocates and validates
++a creation archive ONLY. npt_creation_replay(records, count, callbacks, cookie)
++validates the whole record array before callbacks, then replays in dependency
++order. create gets the original record and opaque parent host object, returns
++an errno-style code and an opaque new object. destroy rolls back failures in
++reverse order, including a non-NULL object returned by the failing callback.
++Successful NULL outputs fail with EINVAL. Successful replay transfers object
++ownership/bookkeeping to the embedder; destroy must undo guest-ID registration
++as well as release objects. Callbacks must validate backend IID/type/kind.
++Context export captures completed private-fence values; generic replay uses
++whatever captured argument is present. It does not restore pending GPU work.
++The internal npt_context_import_creations(ctx, FILE *, tag) supplies actual
++factory/default-device/fence creation callbacks, validates exact IID/type/kind,
++registers guest IDs, and rolls back mappings plus COM references on failure.
++Import requires a pristine context without objects, rings, resources or pending
++work. Its mock-COM production integration test also verifies identity-table
++cleanup and that existing state is never replaced. No GPU execution is tested.
++There is no public snapshot ABI, render-server control operation or session
++restore support. A future render-server operation may call internal export and
++replay after its coordinator freezes/drains contexts and negotiates the exact
++protocol/type-table/backend compatibility contract. Successful creation replay
++must never imply snapshot readiness or full 3D restore.
++
++protocol_tag is a nonzero compatibility fingerprint negotiated by the embedder
++for the exact generated Neptune protocol/type table and backend contract. The
++format version alone is not compatibility negotiation. The caller owns the
++FILE, atomic replacement, flush/fsync, and error cleanup. A failed IO write may
++leave a partial file; only a successfully closed and published file is usable.
++
++The archive uses a 24-byte header (NPTCREAT, LE u32 version=1, LE u32 count,
++LE u64 protocol_tag) and 56-byte records (LE u64 id/parent, LE u32 kind/type,
++16 GUID bytes, LE u64 argument, LE u32 flags, zero reserved u32). GUID fields
++Data1/2/3 are LE followed by Data4 bytes. No native struct padding is persisted.
++The decoder rejects unknown versions/kinds/reserved bits, truncated or extra
++bytes, duplicate IDs, missing or wrong-kind parents and dependency cycles.
++
++Validation without Android hardware:
++
++- tests/npt_creation_replay_test.c: independent mock callbacks exercise ordered
++  factory/device/fence replay and exact parent host opaque/initial arguments,
++  failure at every position, reverse rollback including partial failed objects,
++  NULL successful output, unknown kinds and invalid parent dependencies. No GPU.
++- tests/npt_creation_test.c: host ASan/UBSan, fork+exec write/read and malformed
++  archive rejection (including every truncated prefix).
++- tests/run_npt_creation_context_test.sh BUILD: actual production Create override
++  and object-table integration with a mock COM backend, generated-dispatch-style
++  second registration, export, exec reader, unsupported live-object rejection.
++  BUILD supplies existing renderer config.h and generated virgl-version.h.
++- Modified production translation units compile with the existing Android NDK
++  aarch64-linux-android28 compile commands. GPU execution is not tested.
+--- /dev/null
++++ b/src/neptune/npt_creation_control.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: MIT
++ * Internal FD adapter. This does not establish a quiescence barrier.
++ */
++#ifndef NPT_CREATION_CONTROL_H
++#define NPT_CREATION_CONTROL_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <errno.h>
++#include <unistd.h>
++#include <sys/stat.h>
++
++struct npt_context;
++int npt_context_export_creations(struct npt_context *, FILE *, uint64_t);
++int npt_context_import_creations(struct npt_context *, FILE *, uint64_t);
++
++/* Caller owns fd. expected_tag is a trusted, negotiated backend/protocol
++ * fingerprint; never derive it from the request. quiesced is a host assertion
++ * under an exclusive lease covering rings, async creates, sync/fence threads,
++ * external context operations and destruction, held until this call returns.
++ * Neither this flag nor expected_tag may be populated from wire input.
++ * FD position is consumed; caller handles seek, atomic replacement and fsync.
++ */
++static inline int
++npt_creation_control(struct npt_context *ctx, bool import, uint64_t protocol_tag,
++                     uint64_t expected_tag, int fd, bool quiesced)
++{
++   if (!quiesced)
++      return EBUSY;
++   if (!expected_tag || protocol_tag != expected_tag)
++      return EPROTO;
++   if (!ctx || fd < 0)
++      return EINVAL;
++   struct stat status;
++   if (fstat(fd, &status)) return errno;
++   if (!S_ISREG(status.st_mode) || (!import && status.st_size != 0))
++      return EINVAL;
++   off_t position = lseek(fd, 0, SEEK_CUR);
++   if (position < 0) return errno;
++   if (position != 0) return EINVAL;
++   int copy = dup(fd);
++   if (copy < 0)
++      return errno;
++   FILE *file = fdopen(copy, import ? "rb" : "wb");
++   if (!file) {
++      int err = errno;
++      close(copy);
++      return err;
++   }
++   int err = import ? npt_context_import_creations(ctx, file, protocol_tag) :
++                      npt_context_export_creations(ctx, file, protocol_tag);
++   if (fclose(file) && !err)
++      err = errno ? errno : EIO;
++   return err;
++}
++#endif
+--- /dev/null
++++ b/server/CREATION_CONTROL.md
+@@ -0,0 +1,45 @@
++# Internal Neptune creation archive control
++
++Apply virgl-neptune-render-control.patch after the combined creation-shadow
++patch. No public virglrenderer ABI is changed. Operations belong to the worker's
++context socket, not the main server's client socket: the latter stores only a
++context ID and worker record and has no backend context pointer.
++
++EXPORT_CREATIONS and IMPORT_CREATIONS carry a protocol_tag and exactly one
++SCM_RIGHTS archive FD. They return an errno reply. Malformed sizes, truncated
++headers, unknown/negative operations, and wrong FD counts close/reject the
++request using the normal worker failure path. Semantic rejection returns a
++reply and leaves the control connection usable. The receiver closes its FD
++once, including error paths; the archive adapter duplicates/borrows its input.
++Export flush errors are propagated. Both operations require a regular file at
++offset zero; export also requires an empty file so a prior archive cannot be
++overwritten or retain stale trailing bytes. The caller controls atomic
++replacement, durability and sharing; do not share an active FD offset.
++
++This is a restricted creation-control path. The serialized context control
++owner rejects an attached independent fence socket. The renderer additionally
++requires no rings, monitor, async creation threads, resources, sync queues,
++feedback or pending events. In that subset no background actor can change the
++creation graph and the owner cannot start one during archive IO. Any live ring
++or background state returns EBUSY. No wire-supplied flag grants quiescence.
++Holding the renderer mutex alone is insufficient for an active 3D session;
++full migration still needs a separate barrier/drain implementation.
++The default NPT_CREATION_CONTRACT_TAG is zero; an embedder must supply a trusted
++nonzero build/backend/protocol fingerprint, never echo the request's tag as the
++expected tag. The internal adapter rejects an unset/mismatched expected tag.
++No new thread-stop/barrier mechanism or proxy API is claimed here.
++
++The reusable internal adapter calls npt_context_export_creations or
++npt_context_import_creations after checking quiescence/tag/FD. The existing
++creation importer remains responsible for empty-context checks and supported
++creation graph validation. This restores only supported object creation
++arguments; GPU resources, contents, queues, bindings and fence progress are
++not archived or restored.
++
++Run `sh tests/run_npt_render_control_test.sh` on a POSIX host. The standalone
++host test compiles the production protocol definitions and FD adapter with
++-Wall -Wextra -Werror and mock npt_context archive entry points. It checks
++unknown/unset tags, non-quiesced calls, every truncated request length, missing
++and excess FDs, an SCM_RIGHTS round trip, both backend calls, backend error
++propagation and borrowed-FD lifetime. It does not assert full GPU restoration
++or a production worker quiescence implementation.
+--- /dev/null
++++ b/tests/npt_creation_test.c
+@@ -0,0 +1,86 @@
++/* SPDX-License-Identifier: MIT
++ * Independent host test: cc -std=c11 -Wall -Wextra -Werror
++ * tests/npt_creation_test.c src/neptune/npt_creation.c -o /tmp/npt-creation-test
++ * Run /tmp/npt-creation-test /tmp/npt-creation.bin
++ */
++#include "../src/neptune/npt_creation.h"
++#include <assert.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++static const uint64_t tag = UINT64_C(0x1020304050607080);
++static struct npt_creation_record fixture[] = {
++   {.id = 0x100, .kind = NPT_CREATION_DEVICE12_DEFAULT, .object_type = 7,
++    .iid = {0xf1,0x19,0x98,0x18,0xb6,0x1d,0x57,0x4b,
++            0xbe,0x54,0x18,0x21,0x33,0x9b,0x85,0xf7}, .argument = 0xb000},
++   {.id = 0x200, .parent_id = 0x100, .kind = NPT_CREATION_FENCE12,
++    .object_type = 8,
++    .iid = {0x60,0x18,0xa1,0x0a,0x37,0xb4,0x48,0x4a,
++            0x89,0x66,0x39,0x3e,0x2b,0xc2,0x64,0x3c},
++    .argument = UINT64_C(0xfedcba9876543210), .flags = 1},
++};
++static void check_read(const char *path)
++{
++   FILE *f = fopen(path, "rb"); assert(f);
++   struct npt_creation_record *r = NULL;
++   uint32_t n = 0;
++   assert(npt_creation_read(f, tag, &r, &n) == 0);
++   assert(n == 2);
++   for (uint32_t i = 0; i < n; i++) {
++      assert(r[i].id == fixture[i].id && r[i].parent_id == fixture[i].parent_id);
++      assert(r[i].kind == fixture[i].kind && r[i].object_type == fixture[i].object_type);
++      assert(!memcmp(r[i].iid, fixture[i].iid, 16));
++      assert(r[i].argument == fixture[i].argument && r[i].flags == fixture[i].flags);
++   }
++   free(r); assert(fclose(f) == 0);
++}
++static void reject_bytes(const unsigned char *bytes, size_t size, int expected)
++{
++   FILE *f = tmpfile(); assert(f);
++   assert(fwrite(bytes, 1, size, f) == size); rewind(f);
++   struct npt_creation_record *r = NULL; uint32_t n = 123;
++   int err = npt_creation_read(f, tag, &r, &n);
++   assert(err && (!expected || err == expected));
++   assert(r == NULL && n == 0); fclose(f);
++}
++int main(int argc, char **argv)
++{
++   assert(argc == 2 || argc == 3);
++   if (argc == 3) { check_read(argv[1]); return 0; }
++   FILE *f = fopen(argv[1], "wb"); assert(f);
++   assert(npt_creation_write(f, tag, fixture, 2) == 0);
++   assert(fclose(f) == 0);
++   /* exec discards the writer's address space, not just its FILE state. */
++   pid_t pid = fork(); assert(pid >= 0);
++   if (!pid) { execl(argv[0], argv[0], argv[1], "read", (char *)NULL); _exit(127); }
++   int status; assert(waitpid(pid, &status, 0) == pid);
++   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++   unsigned char bytes[137];
++   f = fopen(argv[1], "rb"); assert(f);
++   assert(fread(bytes, 1, 136, f) == 136); fclose(f);
++   for (size_t i = 0; i < 136; i++) reject_bytes(bytes, i, 0);
++   bytes[136] = 0; reject_bytes(bytes, 137, EINVAL);
++   bytes[8] = 3; reject_bytes(bytes, 136, ENOTSUP); bytes[8] = 1;
++   bytes[16] ^= 1; reject_bytes(bytes, 136, ENOTSUP); bytes[16] ^= 1;
++   bytes[40] = 99; reject_bytes(bytes, 136, ENOTSUP); bytes[40] = 2;
++   bytes[132] = 1; reject_bytes(bytes, 136, ENOTSUP); bytes[132] = 0;
++   bytes[88] = 1; reject_bytes(bytes, 136, EINVAL); bytes[88] = 0;
++   struct npt_creation_record bad[2]; memcpy(bad, fixture, sizeof(bad));
++   f = tmpfile(); assert(f);
++   bad[1].id = bad[0].id;
++   assert(npt_creation_write(f, tag, bad, 2) == EINVAL && ftell(f) == 0);
++   bad[1] = fixture[1]; bad[1].parent_id = 0x999;
++   assert(npt_creation_write(f, tag, bad, 2) == EINVAL && ftell(f) == 0);
++   bad[0].kind = NPT_CREATION_FACTORY1; bad[0].argument = 0;
++   bad[1].parent_id = bad[0].id;
++   assert(npt_creation_write(f, tag, bad, 2) == EINVAL && ftell(f) == 0);
++   bad[0] = fixture[1]; bad[1] = fixture[0];
++   assert(npt_creation_write(f, tag, bad, 2) == EINVAL && ftell(f) == 0);
++   assert(npt_creation_write(f, tag, fixture, NPT_CREATION_MAX_RECORDS + 1) == EINVAL);
++   fclose(f);
++   puts("Neptune creation archive: exec roundtrip and rejection tests passed");
++   return 0;
++}
+--- /dev/null
++++ b/tests/npt_creation_context_test.c
+@@ -0,0 +1,92 @@
++/* SPDX-License-Identifier: MIT
++ * Integration test of production Create override -> object table -> archive.
++ * Uses a mock COM backend (no GPU/device required), and execs a fresh reader.
++ * Build with the same include paths as npt_context.c, function/data sections
++ * and --gc-sections; link npt_context.c, npt_creation.c, Mesa hash_table.c,
++ * ralloc.c and this file. See tests/run_npt_creation_context_test.sh.
++ */
++#include "../src/neptune/npt_overrides_toplevel.c"
++#include <stdarg.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++static uint32_t hash_id(const void *p) { return (uint32_t)*(const uint64_t *)p; }
++static bool equal_id(const void *a, const void *b)
++{ return *(const uint64_t *)a == *(const uint64_t *)b; }
++void npt_log(const char *fmt, ...) { (void)fmt; }
++void os_log_message(const char *message) { fputs(message, stderr); }
++static HRESULT NPT_STDMETHODCALLTYPE query(void *self, const GUID *iid, void **out)
++{ (void)iid; *out = self; return NPT_S_OK; }
++static ULONG NPT_STDMETHODCALLTYPE release(void *self) { (void)self; return 1; }
++static void *vtbl[] = {(void *)query, (void *)release, (void *)release};
++static void **object = vtbl;
++static HRESULT NPT_STDMETHODCALLTYPE create(IUnknown *adapter,
++   D3D_FEATURE_LEVEL feature, const IID *iid, void **out)
++{
++   (void)iid; assert(!adapter); assert(feature == 0xb000);
++   *out = &object; return NPT_S_OK;
++}
++static struct npt_d3d_library library;
++struct npt_d3d_library *npt_renderer_get_library(void) { return &library; }
++
++int main(int argc, char **argv)
++{
++   assert(argc == 2 || argc == 3);
++   FILE *file;
++   if (argc == 3) {
++      file = fopen(argv[1], "rb"); assert(file);
++      struct npt_creation_record *r = NULL; uint32_t count = 0;
++      assert(npt_creation_read(file, 123, &r, &count) == 0 && count == 1);
++      assert(r[0].id == 0x123456 && r[0].kind == NPT_CREATION_DEVICE12_DEFAULT);
++      assert(r[0].argument == 0xb000 && r[0].parent_id == 0);
++      assert(r[0].object_type == NPT_OBJECT_TYPE_ID3D12DEVICE);
++      free(r); fclose(file); return 0;
++   }
++   struct npt_context ctx = {0};
++   assert(mtx_init(&ctx.object_mutex, mtx_plain) == thrd_success);
++   list_inithead(&ctx.rings); list_inithead(&ctx.deferred_releases);
++   list_inithead(&ctx.async_create.queue);
++   list_inithead(&ctx.event_pending_arms); list_inithead(&ctx.event_pending_fences);
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx.gate_ring); i++) {
++#if defined(__linux__)
++      ctx.gate_ring[i].fd = -1;
++#elif !defined(__APPLE__)
++      ctx.gate_ring[i].read_fd = ctx.gate_ring[i].write_fd = -1;
++#endif
++   }
++   ctx.object_table = _mesa_hash_table_create(NULL, hash_id, equal_id);
++   ctx.identity_table = _mesa_pointer_hash_table_create(NULL);
++   assert(ctx.object_table && ctx.identity_table);
++   struct npt_dispatch_context dispatch = {.data = &ctx};
++   library.pfn_D3D12CreateDevice = create;
++   void *out = NULL;
++   const IID iid = NPT_IID_ID3D12Device;
++   struct npt_command_D3D12CreateDevice args = {
++      .MinimumFeatureLevel = 0xb000, .riid = &iid, .ppDevice = &out,
++      ._guest_id_ppDevice = 0x123456,
++   };
++   assert(NPT_SUCCEEDED(npt_override_D3D12CreateDevice(&dispatch, &args)));
++   assert(out == &object);
++   /* Generated dispatcher's post-call registration must remain idempotent. */
++   npt_context_register_object(&ctx, args._guest_id_ppDevice, out,
++                                NPT_OBJECT_TYPE_ID3D12DEVICE);
++   file = fopen(argv[1], "wb"); assert(file);
++   assert(npt_context_export_creations(&ctx, file, 123) == 0);
++   assert(fclose(file) == 0);
++   pid_t pid = fork(); assert(pid >= 0);
++   if (!pid) { execl(argv[0], argv[0], argv[1], "read", (char *)NULL); _exit(127); }
++   int status; assert(waitpid(pid, &status, 0) == pid);
++   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
++   /* A live object created outside covered paths must block the export. */
++   npt_context_register_object(&ctx, 99, out, NPT_OBJECT_TYPE_ID3D12DEVICE);
++   file = tmpfile(); assert(file);
++   assert(npt_context_export_creations(&ctx, file, 123) == ENOTSUP);
++   assert(ftell(file) == 0); fclose(file);
++   npt_context_unregister_object(&ctx, 99);
++   npt_context_unregister_object(&ctx, args._guest_id_ppDevice);
++   _mesa_hash_table_destroy(ctx.object_table, NULL);
++   _mesa_hash_table_destroy(ctx.identity_table, NULL);
++   mtx_destroy(&ctx.object_mutex);
++   puts("Neptune production Create override/object-table/exec archive test passed");
++   return 0;
++}
+--- /dev/null
++++ b/tests/run_npt_creation_context_test.sh
+@@ -0,0 +1,19 @@
++#!/bin/sh
++# Host integration test, reuses an existing renderer config/generated headers.
++# Usage: sh tests/run_npt_creation_context_test.sh /path/to/renderer-build
++set -eu
++build=$(realpath "$1")
++root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT HUP INT TERM
++cd "$root"
++# Android config omits timespec_get although the Linux test host supplies it.
++cc -std=gnu11 -w -DHAVE_TIMESPEC_GET -DHAVE_CONFIG_H -imacros "$build/config.h" -ffunction-sections -fdata-sections \
++ -I"$build" -I"$build/src" -Isrc -Isrc/mesa -Isrc/mesa/compat \
++ -Isrc/mesa/pipe -Isrc/gallium/include -Isrc/gallium/auxiliary \
++ -Isrc/neptune -Isubprojects/directx-native/include \
++ tests/npt_creation_context_test.c src/neptune/npt_context.c \
++ src/neptune/npt_creation.c src/mesa/util/hash_table.c src/mesa/util/ralloc.c \
++ src/mesa/util/u_debug.c \
++ -pthread -Wl,--gc-sections -o "$out/test"
++"$out/test" "$out/archive"
+--- /dev/null
++++ b/tests/npt_creation_replay_test.c
+@@ -0,0 +1,98 @@
++/* SPDX-License-Identifier: MIT
++ * Independent host test: cc -std=c11 -Wall -Wextra -Werror
++ * tests/npt_creation_replay_test.c src/neptune/npt_creation.c -o /tmp/npt-replay
++ * Run /tmp/npt-replay; no GPU, protocol-generated headers or backend required.
++ */
++#include "../src/neptune/npt_creation.h"
++#include <assert.h>
++#include <errno.h>
++#include <string.h>
++
++static const struct npt_creation_record fixture[] = {
++   {.id = 11, .kind = NPT_CREATION_FACTORY1, .object_type = 1, .iid = {1}},
++   {.id = 22, .kind = NPT_CREATION_DEVICE12_DEFAULT, .object_type = 2,
++    .iid = {2}, .argument = 0xb000},
++   {.id = 33, .parent_id = 22, .kind = NPT_CREATION_FENCE12, .object_type = 3,
++    .iid = {3}, .argument = UINT64_C(0xfedcba9876543210), .flags = 1},
++   {.id = 44, .parent_id = 22, .kind = NPT_CREATION_FENCE12, .object_type = 3,
++    .iid = {4}, .argument = 7},
++};
++struct state {
++   unsigned creates, destroys, fail_at, null_at, partial;
++   unsigned tokens[4];
++   uint64_t destroyed[4];
++};
++static int create(const struct npt_creation_record *r, void *parent,
++                  void **out, void *cookie)
++{
++   struct state *s = cookie;
++   unsigned i = s->creates++;
++   assert(i < 4 && *out == NULL);
++   assert(r->id == fixture[i].id && r->kind == fixture[i].kind);
++   assert(r->argument == fixture[i].argument && r->flags == fixture[i].flags);
++   assert(r->object_type == fixture[i].object_type);
++   assert(!memcmp(r->iid, fixture[i].iid, 16));
++   assert(parent == (i >= 2 ? &s->tokens[1] : NULL));
++   if (s->fail_at == i + 1) {
++      if (s->partial) *out = &s->tokens[i];
++      return EACCES;
++   }
++   if (s->null_at != i + 1) *out = &s->tokens[i];
++   return 0;
++}
++static void destroy(const struct npt_creation_record *r, void *object, void *cookie)
++{
++   struct state *s = cookie;
++   unsigned i;
++   for (i = 0; i < 4 && fixture[i].id != r->id; i++) {}
++   assert(i < 4 && object == &s->tokens[i] && s->destroys < 4);
++   s->destroyed[s->destroys++] = r->id;
++}
++static const struct npt_creation_replay_callbacks callbacks = {create, destroy};
++static void reject(const struct npt_creation_record *r, uint32_t n, int error)
++{
++   struct state s = {0};
++   assert(npt_creation_replay(r, n, &callbacks, &s) == error);
++   assert(s.creates == 0 && s.destroys == 0);
++}
++int main(void)
++{
++   struct state s = {0};
++   assert(npt_creation_replay(fixture, 4, &callbacks, &s) == 0);
++   assert(s.creates == 4 && s.destroys == 0);
++   for (unsigned fail = 1; fail <= 4; fail++) {
++      for (unsigned partial = 0; partial <= 1; partial++) {
++         s = (struct state){.fail_at = fail, .partial = partial};
++         assert(npt_creation_replay(fixture, 4, &callbacks, &s) == EACCES);
++         assert(s.creates == fail && s.destroys == fail - 1 + partial);
++         for (unsigned i = 0; i < s.destroys; i++)
++            assert(s.destroyed[i] == fixture[fail - 2 + partial - i].id);
++      }
++   }
++   s = (struct state){.null_at = 3};
++   assert(npt_creation_replay(fixture, 4, &callbacks, &s) == EINVAL);
++   assert(s.creates == 3 && s.destroys == 2);
++   assert(s.destroyed[0] == 22 && s.destroyed[1] == 11);
++   struct npt_creation_record bad[4];
++   memcpy(bad, fixture, sizeof(bad)); bad[3].kind = 99;
++   reject(bad, 4, ENOTSUP); /* Late invalid record must reject before any create. */
++   memcpy(bad, fixture, sizeof(bad)); bad[3].parent_id = 999;
++   reject(bad, 4, EINVAL);
++   bad[3].parent_id = 11; reject(bad, 4, EINVAL); /* Factory is not a device. */
++   bad[3].parent_id = 33; reject(bad, 4, EINVAL); /* Fence is not a device. */
++   bad[3].parent_id = 44; reject(bad, 4, EINVAL); /* Self dependency. */
++   bad[3].parent_id = 0; reject(bad, 4, EINVAL);
++   memcpy(bad, fixture, sizeof(bad)); bad[1] = fixture[2]; bad[2] = fixture[1];
++   reject(bad, 4, EINVAL); /* Forward dependency, even if device appears later. */
++   memcpy(bad, fixture, sizeof(bad)); bad[3].id = 22; reject(bad, 4, EINVAL);
++   reject(NULL, 1, EINVAL);
++   reject(fixture, NPT_CREATION_MAX_RECORDS + 1, EINVAL);
++   assert(npt_creation_replay(NULL, 0, &callbacks, NULL) == 0);
++   assert(npt_creation_replay(NULL, 0, NULL, NULL) == EINVAL);
++   struct npt_creation_replay_callbacks incomplete = {create, NULL};
++   assert(npt_creation_replay(fixture, 4, &incomplete, &s) == EINVAL);
++   incomplete.create = NULL; incomplete.destroy = destroy;
++   assert(npt_creation_replay(fixture, 4, &incomplete, &s) == EINVAL);
++   puts("Neptune creation replay: dependency, rollback and rejection tests passed");
++   return 0;
++}
+--- /dev/null
++++ b/tests/npt_creation_import_test.c
+@@ -0,0 +1,275 @@
++/* SPDX-License-Identifier: MIT
++ * Mock COM backend linked to the production context/archive implementation.
++ */
++#include "npt_context.h"
++#include "npt_library.h"
++#include <stdarg.h>
++
++void npt_log(const char *fmt, ...) { (void)fmt; }
++void os_log_message(const char *message) { fputs(message, stderr); }
++static uint32_t hash_id(const void *p) { return (uint32_t)*(const uint64_t *)p; }
++static bool equal_id(const void *a, const void *b)
++{ return *(const uint64_t *)a == *(const uint64_t *)b; }
++struct mock { void **vtable; unsigned refs, number; uint64_t completed; };
++static struct mock objects[3];
++static unsigned calls, fail_at, null_at, releases[64], release_count;
++static bool alias;
++static unsigned get_calls;
++static uint64_t expected_initial = 1234;
++static UINT64 NPT_STDMETHODCALLTYPE completed(void *self)
++{
++   assert(self == &objects[2] && objects[2].refs);
++   get_calls++;
++   return objects[2].completed;
++}
++static HRESULT NPT_STDMETHODCALLTYPE fence_signal(void *self, UINT64 value)
++{
++   assert(self == &objects[2] && objects[2].refs);
++   objects[2].completed = value;
++   return NPT_S_OK;
++}
++static HRESULT NPT_STDMETHODCALLTYPE query(void *self, const GUID *iid, void **out)
++{ (void)iid; *out = self; ((struct mock *)self)->refs++; return NPT_S_OK; }
++static ULONG NPT_STDMETHODCALLTYPE addref(void *self)
++{ return ++((struct mock *)self)->refs; }
++static ULONG NPT_STDMETHODCALLTYPE release(void *self)
++{
++   struct mock *m = self; assert(m->refs);
++   if (!--m->refs) releases[release_count++] = m->number;
++   return m->refs;
++}
++static HRESULT make(unsigned number, void **out)
++{
++   assert(!*out); calls++;
++   if (calls == null_at) return NPT_S_OK;
++   struct mock *m = &objects[alias && number == 2 ? 1 : number];
++   m->refs++; *out = m;
++   return calls == fail_at ? NPT_E_FAIL : NPT_S_OK;
++}
++static HRESULT NPT_STDMETHODCALLTYPE factory(const IID *iid, void **out)
++{ assert(!memcmp(iid, &NPT_IID_IDXGIFactory1, sizeof(*iid))); return make(0, out); }
++static HRESULT NPT_STDMETHODCALLTYPE device(IUnknown *adapter,
++   D3D_FEATURE_LEVEL level, const IID *iid, void **out)
++{
++   assert(!adapter && level == 0xb000);
++   assert(!memcmp(iid, &NPT_IID_ID3D12Device, sizeof(*iid)));
++   return make(1, out);
++}
++static HRESULT NPT_STDMETHODCALLTYPE fence(void *self, UINT64 value,
++   D3D12_FENCE_FLAGS flags, const IID *iid, void **out)
++{
++   assert(self == &objects[1] && value == expected_initial && flags == 0);
++   assert(!memcmp(iid, &NPT_IID_ID3D12Fence, sizeof(*iid)));
++   HRESULT hr = make(2, out);
++   if (*out) ((struct mock *)*out)->completed = value;
++   return hr;
++}
++static struct npt_d3d_library library;
++struct npt_d3d_library *npt_renderer_get_library(void) { return &library; }
++static void *vtable[37];
++static void set_iid(struct npt_creation_record *r, GUID iid)
++{
++   for (unsigned i = 0; i < 4; i++) r->iid[i] = iid.Data1 >> (i * 8);
++   for (unsigned i = 0; i < 2; i++) {
++      r->iid[4+i] = iid.Data2 >> (i * 8);
++      r->iid[6+i] = iid.Data3 >> (i * 8);
++   }
++   memcpy(r->iid + 8, iid.Data4, 8);
++}
++static struct npt_creation_record records[3];
++static int run(struct npt_context *ctx)
++{
++   FILE *f = tmpfile(); assert(f);
++   assert(npt_creation_write(f, 123, records, 3) == 0); rewind(f);
++   int err = npt_context_import_creations(ctx, f, 123); fclose(f); return err;
++}
++static void export_rejected(struct npt_context *ctx, int error)
++{
++   unsigned before = get_calls;
++   FILE *f = tmpfile(); assert(f);
++   assert(npt_context_export_creations(ctx, f, 123) == error);
++   assert(ftell(f) == 0 && get_calls == before);
++   fclose(f);
++}
++static void empty(struct npt_context *ctx)
++{
++   assert(!ctx->object_table->entries && !ctx->identity_table->entries);
++   for (unsigned i = 0; i < 3; i++) assert(!objects[i].refs);
++}
++int main(void)
++{
++   vtable[0] = (void *)query; vtable[1] = (void *)addref;
++   vtable[2] = (void *)release; vtable[36] = (void *)fence;
++   vtable[NPT_VTBL_ID3D12Fence_GetCompletedValue] = (void *)completed;
++   vtable[NPT_VTBL_ID3D12Fence_Signal] = (void *)fence_signal;
++   for (unsigned i = 0; i < 3; i++) objects[i] = (struct mock){vtable, 0, i};
++   library.pfn_CreateDXGIFactory1 = factory;
++   library.pfn_D3D12CreateDevice = device;
++   struct npt_context ctx = {0};
++   assert(mtx_init(&ctx.object_mutex, mtx_plain) == thrd_success);
++   list_inithead(&ctx.rings); list_inithead(&ctx.deferred_releases);
++   list_inithead(&ctx.async_create.queue);
++   list_inithead(&ctx.event_pending_arms); list_inithead(&ctx.event_pending_fences);
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx.gate_ring); i++) {
++#if defined(__linux__)
++      ctx.gate_ring[i].fd = -1;
++#elif !defined(__APPLE__)
++      ctx.gate_ring[i].read_fd = ctx.gate_ring[i].write_fd = -1;
++#endif
++   }
++   ctx.object_table = _mesa_hash_table_create(NULL, hash_id, equal_id);
++   ctx.identity_table = _mesa_pointer_hash_table_create(NULL);
++   records[0] = (struct npt_creation_record){.id=11, .kind=NPT_CREATION_FACTORY1,
++      .object_type=NPT_OBJECT_TYPE_IDXGIFACTORY1};
++   records[1] = (struct npt_creation_record){.id=22, .kind=NPT_CREATION_DEVICE12_DEFAULT,
++      .object_type=NPT_OBJECT_TYPE_ID3D12DEVICE, .argument=0xb000};
++   records[2] = (struct npt_creation_record){.id=33, .parent_id=22,
++      .kind=NPT_CREATION_FENCE12, .object_type=NPT_OBJECT_TYPE_ID3D12FENCE,
++      .argument=1234};
++   set_iid(&records[0], NPT_IID_IDXGIFactory1);
++   set_iid(&records[1], NPT_IID_ID3D12Device);
++   set_iid(&records[2], NPT_IID_ID3D12Fence);
++   assert(npt_context_creations_quiescent(&ctx));
++   assert(run(&ctx) == 0 && calls == 3 && ctx.object_table->entries == 3);
++   assert(npt_context_creations_quiescent(&ctx));
++   /* Exercise actual COM vtable methods, not archive-only data: CPU Signal
++    * changes the fence after CreateFence(1234). Export must query live state. */
++   PFN_ID3D12Fence_Signal sig = NPT_COM_VTBL_FUNC(PFN_ID3D12Fence_Signal,
++      npt_com_vtable(&objects[2]), NPT_VTBL_ID3D12Fence_Signal);
++   PFN_ID3D12Fence_GetCompletedValue get = NPT_COM_VTBL_FUNC(
++      PFN_ID3D12Fence_GetCompletedValue, npt_com_vtable(&objects[2]),
++      NPT_VTBL_ID3D12Fence_GetCompletedValue);
++   assert(get(&objects[2]) == 1234);
++   assert(sig(&objects[2], 4321) == NPT_S_OK);
++   FILE *f = tmpfile(); assert(f);
++   assert(npt_context_export_creations(&ctx, f, 123) == 0); rewind(f);
++   struct npt_creation_record *read = NULL; uint32_t count = 0;
++   assert(!npt_creation_read(f, 123, &read, &count) && count == 3);
++   for (unsigned i = 0; i < 3; i++) {
++      bool found = false;
++      for (unsigned j = 0; j < 3; j++)
++         if (read[j].id == records[i].id) {
++            assert(read[j].object_type == records[i].object_type);
++            assert(read[j].parent_id == records[i].parent_id);
++            assert(!memcmp(read[j].iid, records[i].iid, 16));
++            assert(read[j].argument == (i == 2 ? 4321 : records[i].argument));
++            found = true;
++         }
++      assert(found);
++   }
++   free(read);
++   for (unsigned i = 3; i-- > 0;) {
++      npt_context_unregister_object(&ctx, records[i].id); release(&objects[i]);
++   }
++   empty(&ctx);
++   rewind(f); expected_initial = 4321;
++   assert(npt_context_import_creations(&ctx, f, 123) == 0);
++   assert(get(&objects[2]) == 4321);
++   fclose(f); expected_initial = 1234;
++   /* Device removal and a missing real COM method reject before any bytes. */
++   assert(sig(&objects[2], UINT64_MAX) == NPT_S_OK);
++   f = tmpfile(); assert(f);
++   assert(npt_context_export_creations(&ctx, f, 123) == EIO && ftell(f) == 0);
++   fclose(f);
++   assert(sig(&objects[2], 4321) == NPT_S_OK);
++   vtable[NPT_VTBL_ID3D12Fence_GetCompletedValue] = NULL;
++   f = tmpfile(); assert(f);
++   assert(npt_context_export_creations(&ctx, f, 123) == ENOSYS && ftell(f) == 0);
++   fclose(f);
++   vtable[NPT_VTBL_ID3D12Fence_GetCompletedValue] = (void *)completed;
++   unsigned old_calls = calls;
++   assert(run(&ctx) == EBUSY && calls == old_calls && ctx.object_table->entries == 3);
++   for (unsigned i = 3; i-- > 0;) {
++      npt_context_unregister_object(&ctx, records[i].id); release(&objects[i]);
++   }
++   empty(&ctx);
++   for (unsigned failure = 1; failure <= 3; failure++) {
++      calls = release_count = 0; fail_at = failure;
++      assert(run(&ctx) == EIO && calls == failure); empty(&ctx);
++      assert(release_count == failure);
++      for (unsigned i = 0; i < failure; i++) assert(releases[i] == failure - i - 1);
++   }
++   fail_at = 0; null_at = 3; calls = release_count = 0;
++   assert(run(&ctx) == EIO); empty(&ctx); assert(release_count == 2);
++   null_at = 0; alias = true; calls = release_count = 0;
++   assert(run(&ctx) == ENOTSUP); empty(&ctx); alias = false;
++   /* Renderer policy is deliberately stricter than generic wire flags. */
++   const uint32_t unsupported_flags[] = {1, 2, 3, 4, 7, 0x80000000u};
++   for (unsigned i = 0; i < ARRAY_SIZE(unsupported_flags); i++) {
++      records[2].flags = unsupported_flags[i]; calls = 0;
++      assert(run(&ctx) != 0 && !calls); empty(&ctx);
++      objects[1].refs = objects[2].refs = 1;
++      npt_context_record_creation(&ctx, 22, &objects[1],
++         NPT_OBJECT_TYPE_ID3D12DEVICE, NPT_CREATION_DEVICE12_DEFAULT,
++         NULL, &NPT_IID_ID3D12Device, 0xb000, 0);
++      npt_context_record_creation(&ctx, 33, &objects[2],
++         NPT_OBJECT_TYPE_ID3D12FENCE, NPT_CREATION_FENCE12,
++         &objects[1], &NPT_IID_ID3D12Fence, 1234, records[2].flags);
++      export_rejected(&ctx, ENOTSUP);
++      npt_context_unregister_object(&ctx, 33); release(&objects[2]);
++      npt_context_unregister_object(&ctx, 22); release(&objects[1]);
++      empty(&ctx);
++   }
++   records[2].flags = 0;
++   records[2].argument = UINT64_MAX;
++   assert(run(&ctx) == ENOTSUP && !calls); empty(&ctx);
++   records[2].argument = 1234;
++   records[2].object_type = NPT_OBJECT_TYPE_ID3D12DEVICE;
++   assert(run(&ctx) == ENOTSUP && !calls); empty(&ctx);
++   records[2].object_type = NPT_OBJECT_TYPE_ID3D12FENCE;
++   records[2].iid[0] ^= 0xff;
++   assert(run(&ctx) == ENOTSUP && !calls); empty(&ctx);
++   records[2].iid[0] ^= 0xff;
++   struct list_head live_ring;
++   list_addtail(&live_ring, &ctx.rings);
++   assert(!npt_context_creations_quiescent(&ctx));
++   export_rejected(&ctx, EBUSY);
++   list_del(&live_ring);
++   ctx.async_create.thread_count = 1;
++   assert(!npt_context_creations_quiescent(&ctx));
++   export_rejected(&ctx, EBUSY);
++   ctx.async_create.thread_count = 0;
++   ctx.sync_maps.count = 1;
++   assert(!npt_context_creations_quiescent(&ctx));
++   export_rejected(&ctx, EBUSY);
++   assert(run(&ctx) == EBUSY && !calls); ctx.sync_maps.count = 0;
++   ctx.resource_table = _mesa_hash_table_create(NULL, hash_id, equal_id);
++   uint64_t resource_id = 123;
++   struct hash_entry *resource = _mesa_hash_table_insert(ctx.resource_table,
++      &resource_id, &resource_id);
++   assert(resource && run(&ctx) == EBUSY && !calls);
++   export_rejected(&ctx, EBUSY);
++   assert(_mesa_hash_table_search(ctx.resource_table, &resource_id)->data == &resource_id);
++   _mesa_hash_table_remove(ctx.resource_table, resource);
++   _mesa_hash_table_destroy(ctx.resource_table, NULL); ctx.resource_table = NULL;
++   struct list_head pending_arm; list_addtail(&pending_arm, &ctx.event_pending_arms);
++   assert(run(&ctx) == EBUSY && !calls);
++   export_rejected(&ctx, EBUSY); list_del(&pending_arm);
++   ctx.feedback.pending_count = 1;
++   export_rejected(&ctx, EBUSY); ctx.feedback.pending_count = 0;
++   ctx.async_create.thread_count = 1;
++   /* Non-quiescent export must reject before dereferencing ANY fence COM
++    * pointer. A missing method would otherwise return ENOSYS. */
++   vtable[NPT_VTBL_ID3D12Fence_GetCompletedValue] = NULL;
++   objects[1].refs = objects[2].refs = 1;
++   npt_context_record_creation(&ctx, 22, &objects[1],
++      NPT_OBJECT_TYPE_ID3D12DEVICE, NPT_CREATION_DEVICE12_DEFAULT,
++      NULL, &NPT_IID_ID3D12Device, 0xb000, 0);
++   npt_context_record_creation(&ctx, 33, &objects[2],
++      NPT_OBJECT_TYPE_ID3D12FENCE, NPT_CREATION_FENCE12,
++      &objects[1], &NPT_IID_ID3D12Fence, 1234, 0);
++   export_rejected(&ctx, EBUSY);
++   npt_context_unregister_object(&ctx, 33); release(&objects[2]);
++   npt_context_unregister_object(&ctx, 22); release(&objects[1]);
++   vtable[NPT_VTBL_ID3D12Fence_GetCompletedValue] = (void *)completed;
++   ctx.async_create.thread_count = 0;
++   npt_context_register_failed_object(&ctx, 77);
++   assert(run(&ctx) == EBUSY && !calls && ctx.object_table->entries == 1);
++   npt_context_unregister_object(&ctx, 77);
++   library.pfn_D3D12CreateDevice = NULL; calls = release_count = 0;
++   assert(run(&ctx) == ENOSYS && calls == 1 && release_count == 1); empty(&ctx);
++   _mesa_hash_table_destroy(ctx.object_table, NULL);
++   _mesa_hash_table_destroy(ctx.identity_table, NULL); mtx_destroy(&ctx.object_mutex);
++   puts("Neptune production import COM creation/registration/rollback/state tests passed");
++   return 0;
++}
+--- /dev/null
++++ b/tests/run_npt_creation_import_test.sh
+@@ -0,0 +1,18 @@
++#!/bin/sh
++# Host mock-COM integration with the actual renderer context implementation.
++# Usage: sh tests/run_npt_creation_import_test.sh /path/to/renderer-build
++set -eu
++build=$(realpath "$1")
++root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT HUP INT TERM
++cd "$root"
++${CC:-cc} ${CFLAGS:-} -std=gnu11 -DHAVE_TIMESPEC_GET -DHAVE_CONFIG_H -imacros "$build/config.h" \
++ -ffunction-sections -fdata-sections \
++ -I"$build" -I"$build/src" -Isrc -Isrc/mesa -Isrc/mesa/compat \
++ -Isrc/mesa/pipe -Isrc/gallium/include -Isrc/gallium/auxiliary \
++ -Isrc/neptune -Isubprojects/directx-native/include \
++ tests/npt_creation_import_test.c src/neptune/npt_context.c \
++ src/neptune/npt_creation.c src/mesa/util/hash_table.c src/mesa/util/ralloc.c \
++ src/mesa/util/u_debug.c -pthread -Wl,--gc-sections -o "$out/test"
++"$out/test"
+--- /dev/null
++++ b/tests/npt_render_control_test.c
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: MIT
++ * Host protocol/FD-adapter test. Backend functions are mocks: no GPU required.
++ */
++#include <assert.h>
++#include <stddef.h>
++#include <string.h>
++#include <sys/socket.h>
++#include "../server/render_protocol.h"
++#include "../src/neptune/npt_creation_control.h"
++
++struct npt_context { int unused; };
++static int exports, imports, backend_error;
++int npt_context_export_creations(struct npt_context *ctx, FILE *file, uint64_t tag)
++{
++   assert(ctx && tag == 123);
++   exports++;
++   if (backend_error) return backend_error;
++   return fwrite("archive", 1, 7, file) == 7 ? 0 : EIO;
++}
++int npt_context_import_creations(struct npt_context *ctx, FILE *file, uint64_t tag)
++{
++   char buf[7];
++   assert(ctx && tag == 123);
++   imports++;
++   if (backend_error) return backend_error;
++   return fread(buf, 1, sizeof(buf), file) == sizeof(buf) &&
++          !memcmp(buf, "archive", sizeof(buf)) ? 0 : EINVAL;
++}
++
++int main(void)
++{
++   struct npt_context ctx = {0};
++   FILE *archive = tmpfile();
++   assert(archive);
++   int fd = fileno(archive);
++   assert(npt_creation_control(&ctx, false, 123, 123, fd, false) == EBUSY);
++   assert(npt_creation_control(&ctx, false, 124, 123, fd, true) == EPROTO);
++   assert(npt_creation_control(&ctx, false, 123, 0, fd, true) == EPROTO);
++   assert(!exports && !imports && ftell(archive) == 0);
++
++   /* SCM_RIGHTS duplicates the archive descriptor into the receiver. */
++   int sockets[2];
++   assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets) == 0);
++   struct render_context_op_creation_request request = {
++      .header.op = RENDER_CONTEXT_OP_EXPORT_CREATIONS, .protocol_tag = 123,
++   };
++   union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } control;
++   memset(&control, 0, sizeof(control));
++   struct iovec iov = { &request, sizeof(request) };
++   struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
++      .msg_control = control.data, .msg_controllen = sizeof(control.data) };
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   cmsg->cmsg_level = SOL_SOCKET; cmsg->cmsg_type = SCM_RIGHTS;
++   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++   memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
++   assert(sendmsg(sockets[0], &msg, 0) == sizeof(request));
++   memset(&request, 0, sizeof(request));
++   assert(recvmsg(sockets[1], &msg, 0) == sizeof(request));
++   int received;
++   memcpy(&received, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof(received));
++   assert(render_context_creation_request_valid(sizeof(request), 1));
++   for (size_t size = 0; size < sizeof(request); size++)
++      assert(!render_context_creation_request_valid(size, 1));
++   assert(!render_context_creation_request_valid(sizeof(request) + 1, 1));
++   assert(!render_context_creation_request_valid(sizeof(request), 0));
++   assert(!render_context_creation_request_valid(sizeof(request), 2));
++   assert(npt_creation_control(&ctx, false, request.protocol_tag, 123, received, true) == 0);
++   assert(lseek(received, 0, SEEK_SET) == 0);
++   assert(npt_creation_control(&ctx, true, 123, 123, received, true) == 0);
++   assert(exports == 1 && imports == 1);
++   assert(npt_creation_control(&ctx, false, 123, 123, received, true) == EINVAL);
++   assert(npt_creation_control(&ctx, true, 123, 123, received, true) == EINVAL);
++   assert(lseek(received, 0, SEEK_SET) == 0);
++   assert(npt_creation_control(&ctx, false, 123, 123, received, true) == EINVAL);
++   assert(lseek(received, 0, SEEK_END) == 7);
++   assert(lseek(received, 0, SEEK_SET) == 0);
++   backend_error = ENOTSUP;
++   assert(npt_creation_control(&ctx, true, 123, 123, received, true) == ENOTSUP);
++   assert(lseek(received, 0, SEEK_SET) == 0); /* borrowed fd remains open */
++   close(received); close(sockets[0]); close(sockets[1]); fclose(archive);
++   puts("render control: tag/quiescence/truncation/FD counts/SCM_RIGHTS/export/import passed");
++   return 0;
++}
+--- /dev/null
++++ b/tests/run_npt_render_control_test.sh
+@@ -0,0 +1,9 @@
++#!/bin/sh
++# No GPU/backend, generated headers or configured Meson build required.
++set -eu
++root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT HUP INT TERM
++${CC:-cc} ${CFLAGS:-} -std=gnu11 -Wall -Wextra -Werror -I"$root/src" \
++   "$root/tests/npt_render_control_test.c" -o "$out/test"
++"$out/test"
+--- a/src/neptune/npt_overrides_shared_handle.c
++++ b/src/neptune/npt_overrides_shared_handle.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "npt_overrides.h"
++#include "npt_context.h"
+ 
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune-protocol/npt_protocol_host_id3d11device.h"
+@@ -130,7 +131,76 @@
+    .CreateSharedHandle = reject_IDXGIResource1_CreateSharedHandle,
+ };
+ 
++static HRESULT
++checkpoint_ID3D11Device_CreateBuffer(struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateBuffer *args,
++   PFN_ID3D11Device_CreateBuffer original)
++{
++   args->ret = original(args->_self, args->pDesc, args->pInitialData, args->ppBuffer);
++   if (NPT_SUCCEEDED(args->ret) && args->ppBuffer && *args->ppBuffer)
++      npt_context_record_buffer11(npt_context_from_dispatch(ctx),
++         args->_guest_id_ppBuffer, *args->ppBuffer, args->_self, args->pDesc);
++   return args->ret;
++}
++
++static HRESULT
++checkpoint_ID3D11Device_CreateTexture2D(struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateTexture2D *args,
++   PFN_ID3D11Device_CreateTexture2D original)
++{
++   args->ret = original(args->_self, args->pDesc, args->pInitialData, args->ppTexture2D);
++   if (NPT_SUCCEEDED(args->ret) && args->ppTexture2D && *args->ppTexture2D)
++      npt_context_record_texture2d11(npt_context_from_dispatch(ctx),
++         args->_guest_id_ppTexture2D, *args->ppTexture2D, args->_self, args->pDesc);
++   return args->ret;
++}
++
++static HRESULT
++checkpoint_ID3D11Device_CreateVertexShader(struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateVertexShader *args,
++   PFN_ID3D11Device_CreateVertexShader original)
++{
++   args->ret = original(args->_self, args->pShaderBytecode, args->BytecodeLength,
++      args->pClassLinkage, args->ppVertexShader);
++   if (NPT_SUCCEEDED(args->ret) && !args->pClassLinkage &&
++       args->ppVertexShader && *args->ppVertexShader)
++      npt_context_record_shader11(npt_context_from_dispatch(ctx), args->_guest_id_ppVertexShader,
++         *args->ppVertexShader, args->_self, true, args->pShaderBytecode, args->BytecodeLength);
++   return args->ret;
++}
++
++static HRESULT
++checkpoint_ID3D11Device_CreatePixelShader(struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreatePixelShader *args,
++   PFN_ID3D11Device_CreatePixelShader original)
++{
++   args->ret = original(args->_self, args->pShaderBytecode, args->BytecodeLength,
++      args->pClassLinkage, args->ppPixelShader);
++   if (NPT_SUCCEEDED(args->ret) && !args->pClassLinkage &&
++       args->ppPixelShader && *args->ppPixelShader)
++      npt_context_record_shader11(npt_context_from_dispatch(ctx), args->_guest_id_ppPixelShader,
++         *args->ppPixelShader, args->_self, false, args->pShaderBytecode, args->BytecodeLength);
++   return args->ret;
++}
++
++static HRESULT
++checkpoint_ID3D11Device_CreateRenderTargetView(struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateRenderTargetView *args,
++   PFN_ID3D11Device_CreateRenderTargetView original)
++{
++   args->ret = original(args->_self, args->pResource, args->pDesc, args->ppRTView);
++   if (NPT_SUCCEEDED(args->ret) && !args->pDesc && args->ppRTView && *args->ppRTView)
++      npt_context_record_target11(npt_context_from_dispatch(ctx), args->_guest_id_ppRTView,
++         *args->ppRTView, args->pResource);
++   return args->ret;
++}
++
+ struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides = {
++   .CreateBuffer = checkpoint_ID3D11Device_CreateBuffer,
++   .CreateTexture2D = checkpoint_ID3D11Device_CreateTexture2D,
++   .CreateVertexShader = checkpoint_ID3D11Device_CreateVertexShader,
++   .CreatePixelShader = checkpoint_ID3D11Device_CreatePixelShader,
++   .CreateRenderTargetView = checkpoint_ID3D11Device_CreateRenderTargetView,
+    .OpenSharedResource = reject_ID3D11Device_OpenSharedResource,
+ };
+ 
+--- /dev/null
++++ b/src/neptune/npt_checkpoint_d3d11.h
+@@ -0,0 +1,200 @@
++/* SPDX-License-Identifier: MIT
++ * Included by npt_context.c. Restricted D3D11 buffer capture; caller excludes
++ * all guest/background COM activity. Pipeline/ring restore remains unsupported.
++ */
++static void
++npt_buffer11_encode(uint8_t *bytes, const D3D11_BUFFER_DESC *desc)
++{
++   uint32_t fields[] = { desc->ByteWidth, desc->Usage, desc->BindFlags,
++      desc->CPUAccessFlags, desc->MiscFlags, desc->StructureByteStride };
++   for (unsigned i = 0; i < 6; i++)
++      for (unsigned j = 0; j < 4; j++) bytes[4*i+j] = fields[i] >> (8*j);
++}
++
++static void
++npt_buffer11_decode(const uint8_t *bytes, D3D11_BUFFER_DESC *desc)
++{
++   uint32_t fields[6] = {0};
++   for (unsigned i = 0; i < 6; i++)
++      for (unsigned j = 0; j < 4; j++) fields[i] |= (uint32_t)bytes[4*i+j] << (8*j);
++   *desc = (D3D11_BUFFER_DESC) { .ByteWidth = fields[0], .Usage = fields[1],
++      .BindFlags = fields[2], .CPUAccessFlags = fields[3], .MiscFlags = fields[4],
++      .StructureByteStride = fields[5] };
++}
++
++void
++npt_context_record_buffer11(struct npt_context *ctx, uint64_t id, void *object,
++                            void *parent, const D3D11_BUFFER_DESC *desc)
++{
++   if (!desc || !object || !parent) return;
++   uint8_t bytes[NPT_CREATION_BUFFER11_DESC_SIZE];
++   npt_buffer11_encode(bytes, desc);
++   /* Validation reads descriptor bytes only; byte count is checked before IO. */
++   struct npt_creation_record record = { .kind = NPT_CREATION_BUFFER11,
++      .argument = desc->ByteWidth, .payload = bytes,
++      .payload_size = (uint64_t)desc->ByteWidth + sizeof(bytes) };
++   if (npt_creation_validate_buffer11(&record)) return;
++   npt_context_record_creation(ctx, id, object, NPT_OBJECT_TYPE_ID3D11BUFFER,
++      NPT_CREATION_BUFFER11, parent, &NPT_IID_ID3D11Buffer, desc->ByteWidth, 0);
++   mtx_lock(&ctx->object_mutex);
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
++   struct npt_object *e = entry ? entry->data : NULL;
++   if (e && e->host_ptr == object && e->has_creation) e->buffer11_desc = *desc;
++   mtx_unlock(&ctx->object_mutex);
++}
++
++static int
++npt_buffer11_capture(void *object, uint8_t *bytes, const D3D11_BUFFER_DESC *desc)
++{
++   PFN_ID3D11DeviceChild_GetDevice get_device = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(object),
++      NPT_VTBL_ID3D11DeviceChild_GetDevice);
++   if (!get_device) return ENOSYS;
++   ID3D11Device *device = NULL;
++   ID3D11DeviceContext *context = NULL;
++   ID3D11Buffer *staging = NULL;
++   get_device(object, &device);
++   if (!device) return EIO;
++   int err = ENOSYS;
++   PFN_ID3D11Device_GetImmediateContext get_context = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11Device_GetImmediateContext, npt_com_vtable(device),
++      NPT_VTBL_ID3D11Device_GetImmediateContext);
++   PFN_ID3D11Device_CreateBuffer create = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11Device_CreateBuffer, npt_com_vtable(device),
++      NPT_VTBL_ID3D11Device_CreateBuffer);
++   PFN_ID3D11Device_GetDeviceRemovedReason removed = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11Device_GetDeviceRemovedReason, npt_com_vtable(device),
++      NPT_VTBL_ID3D11Device_GetDeviceRemovedReason);
++   if (!get_context || !create || !removed) goto done;
++   get_context(device, &context);
++   if (!context) { err = EIO; goto done; }
++   PFN_ID3D11DeviceContext_CopyResource copy = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11DeviceContext_CopyResource, npt_com_vtable(context),
++      NPT_VTBL_ID3D11DeviceContext_CopyResource);
++   PFN_ID3D11DeviceContext_Map map = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11DeviceContext_Map, npt_com_vtable(context), NPT_VTBL_ID3D11DeviceContext_Map);
++   PFN_ID3D11DeviceContext_Unmap unmap = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11DeviceContext_Unmap, npt_com_vtable(context), NPT_VTBL_ID3D11DeviceContext_Unmap);
++   if (!copy || !map || !unmap) goto done;
++   D3D11_BUFFER_DESC staging_desc = { .ByteWidth = desc->ByteWidth,
++      .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ };
++   if (NPT_FAILED(create(device, &staging_desc, NULL, &staging)) || !staging) {
++      err = EIO; goto done;
++   }
++   copy(context, (ID3D11Resource *)staging, object);
++   D3D11_MAPPED_SUBRESOURCE mapped = {0};
++   /* Blocking READ Map waits for the staging copy, not just command decoding. */
++   if (NPT_FAILED(map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped))) {
++      err = EIO; goto done;
++   }
++   err = mapped.pData ? 0 : EIO;
++   if (!err) memcpy(bytes, mapped.pData, desc->ByteWidth);
++   unmap(context, (ID3D11Resource *)staging, 0);
++   if (NPT_FAILED(removed(device))) err = EIO;
++done:
++   if (staging) npt_com_release(staging);
++   if (context) npt_com_release(context);
++   npt_com_release(device);
++   return err;
++}
++
++static void
++npt_texture2d11_encode(uint8_t *bytes, const D3D11_TEXTURE2D_DESC *desc)
++{
++   uint32_t fields[] = { desc->Width, desc->Height, desc->MipLevels, desc->ArraySize,
++      desc->Format, desc->SampleDesc.Count, desc->SampleDesc.Quality, desc->Usage,
++      desc->BindFlags, desc->CPUAccessFlags, desc->MiscFlags };
++   for (unsigned i = 0; i < 11; i++)
++      for (unsigned j = 0; j < 4; j++) bytes[4*i+j] = fields[i] >> (8*j);
++}
++
++static void
++npt_texture2d11_decode(const uint8_t *bytes, D3D11_TEXTURE2D_DESC *desc)
++{
++   uint32_t fields[11] = {0};
++   for (unsigned i = 0; i < 11; i++)
++      for (unsigned j = 0; j < 4; j++) fields[i] |= (uint32_t)bytes[4*i+j] << (8*j);
++   *desc = (D3D11_TEXTURE2D_DESC) { .Width = fields[0], .Height = fields[1],
++      .MipLevels = fields[2], .ArraySize = fields[3], .Format = fields[4],
++      .SampleDesc = { fields[5], fields[6] }, .Usage = fields[7],
++      .BindFlags = fields[8], .CPUAccessFlags = fields[9], .MiscFlags = fields[10] };
++}
++
++void
++npt_context_record_texture2d11(struct npt_context *ctx, uint64_t id, void *object,
++                               void *parent, const D3D11_TEXTURE2D_DESC *desc)
++{
++   if (!desc || !object || !parent || desc->Width > 4096 || desc->Height > 4096) return;
++   uint8_t bytes[NPT_CREATION_TEXTURE2D11_DESC_SIZE];
++   npt_texture2d11_encode(bytes, desc);
++   uint64_t size = (uint64_t)desc->Width * desc->Height * 4;
++   struct npt_creation_record record = { .kind = NPT_CREATION_TEXTURE2D11,
++      .argument = size, .payload = bytes, .payload_size = size + sizeof(bytes) };
++   if (npt_creation_validate_texture2d11(&record)) return;
++   npt_context_record_creation(ctx, id, object, NPT_OBJECT_TYPE_ID3D11TEXTURE2D,
++      NPT_CREATION_TEXTURE2D11, parent, &NPT_IID_ID3D11Texture2D, size, 0);
++   mtx_lock(&ctx->object_mutex);
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
++   struct npt_object *e = entry ? entry->data : NULL;
++   if (e && e->host_ptr == object && e->has_creation) e->texture2d11_desc = *desc;
++   mtx_unlock(&ctx->object_mutex);
++}
++
++static int
++npt_texture2d11_capture(void *object, uint8_t *bytes, const D3D11_TEXTURE2D_DESC *desc)
++{
++   PFN_ID3D11DeviceChild_GetDevice get_device = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(object),
++      NPT_VTBL_ID3D11DeviceChild_GetDevice);
++   if (!get_device) return ENOSYS;
++   ID3D11Device *device = NULL;
++   ID3D11DeviceContext *context = NULL;
++   ID3D11Texture2D *staging = NULL;
++   get_device(object, &device);
++   if (!device) return EIO;
++   int err = ENOSYS;
++   PFN_ID3D11Device_GetImmediateContext get_context = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11Device_GetImmediateContext, npt_com_vtable(device),
++      NPT_VTBL_ID3D11Device_GetImmediateContext);
++   PFN_ID3D11Device_CreateTexture2D create = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11Device_CreateTexture2D, npt_com_vtable(device),
++      NPT_VTBL_ID3D11Device_CreateTexture2D);
++   PFN_ID3D11Device_GetDeviceRemovedReason removed = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11Device_GetDeviceRemovedReason, npt_com_vtable(device),
++      NPT_VTBL_ID3D11Device_GetDeviceRemovedReason);
++   if (!get_context || !create || !removed) goto done;
++   get_context(device, &context);
++   if (!context) { err = EIO; goto done; }
++   PFN_ID3D11DeviceContext_CopyResource copy = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11DeviceContext_CopyResource, npt_com_vtable(context),
++      NPT_VTBL_ID3D11DeviceContext_CopyResource);
++   PFN_ID3D11DeviceContext_Map map = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11DeviceContext_Map, npt_com_vtable(context), NPT_VTBL_ID3D11DeviceContext_Map);
++   PFN_ID3D11DeviceContext_Unmap unmap = NPT_COM_VTBL_FUNC(
++      PFN_ID3D11DeviceContext_Unmap, npt_com_vtable(context), NPT_VTBL_ID3D11DeviceContext_Unmap);
++   if (!copy || !map || !unmap) goto done;
++   D3D11_TEXTURE2D_DESC staging_desc = *desc;
++   staging_desc.Usage = D3D11_USAGE_STAGING;
++   staging_desc.BindFlags = staging_desc.MiscFlags = 0;
++   staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++   if (NPT_FAILED(create(device, &staging_desc, NULL, &staging)) || !staging) {
++      err = EIO; goto done;
++   }
++   copy(context, (ID3D11Resource *)staging, object);
++   D3D11_MAPPED_SUBRESOURCE mapped = {0};
++   if (NPT_FAILED(map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped))) {
++      err = EIO; goto done;
++   }
++   uint32_t row = desc->Width * 4;
++   err = mapped.pData && mapped.RowPitch >= row ? 0 : EIO;
++   if (!err)
++      for (uint32_t y = 0; y < desc->Height; y++)
++         memcpy(bytes + (size_t)y * row, (uint8_t *)mapped.pData + (size_t)y * mapped.RowPitch, row);
++   unmap(context, (ID3D11Resource *)staging, 0);
++   if (NPT_FAILED(removed(device))) err = EIO;
++done:
++   if (staging) npt_com_release(staging);
++   if (context) npt_com_release(context);
++   npt_com_release(device);
++   return err;
++}
+--- /dev/null
++++ b/src/neptune/npt_checkpoint_pipeline11.h
+@@ -0,0 +1,156 @@
++/* SPDX-License-Identifier: MIT
++ * object_mutex held, no ring/background actors. The command whitelist keeps
++ * all unimplemented pipeline state in its default state.
++ */
++static void npt_pipeline11_put(uint8_t *p, uint64_t value, unsigned size)
++{ for (unsigned i = 0; i < size; i++) p[i] = value >> (i*8); }
++static uint64_t npt_pipeline11_get(const uint8_t *p, unsigned size)
++{
++   uint64_t value = 0;
++   for (unsigned i = 0; i < size; i++) value |= (uint64_t)p[i] << (i*8);
++   return value;
++}
++
++void
++npt_context_record_shader11(struct npt_context *ctx, uint64_t id, void *object,
++                             void *parent, bool vertex, const void *bytes, size_t size)
++{
++   if (!bytes || size > NPT_CREATION_MAX_PAYLOAD) return;
++   struct npt_creation_record record = {
++      .kind = vertex ? NPT_CREATION_VERTEX_SHADER11 : NPT_CREATION_PIXEL_SHADER11,
++      .argument = size, .payload_size = size, .payload = (uint8_t *)bytes };
++   if (npt_creation_validate_shader11(&record)) return;
++   npt_context_record_creation(ctx, id, object,
++      vertex ? NPT_OBJECT_TYPE_ID3D11VERTEXSHADER : NPT_OBJECT_TYPE_ID3D11PIXELSHADER,
++      record.kind, parent, vertex ? &NPT_IID_ID3D11VertexShader : &NPT_IID_ID3D11PixelShader, size, 0);
++   mtx_lock(&ctx->object_mutex);
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
++   struct npt_object *e = entry ? entry->data : NULL;
++   if (e && e->has_creation && e->host_ptr == object) {
++      uint64_t total = size;
++      hash_table_foreach(ctx->object_table, item)
++         total += ((struct npt_object *)item->data)->creation.payload_size;
++      e->creation.payload = total <= NPT_CREATION_MAX_TOTAL_PAYLOAD ? malloc(size) : NULL;
++      if (!e->creation.payload) e->has_creation = false;
++      else {
++         memcpy(e->creation.payload, bytes, size);
++         e->creation.payload_size = size;
++      }
++   }
++   mtx_unlock(&ctx->object_mutex);
++}
++
++void
++npt_context_record_target11(struct npt_context *ctx, uint64_t id, void *object, void *texture)
++{
++   npt_context_record_creation(ctx, id, object, NPT_OBJECT_TYPE_ID3D11RENDERTARGETVIEW,
++      NPT_CREATION_RENDER_TARGET11, texture, &NPT_IID_ID3D11RenderTargetView, 0, 0);
++}
++
++/* COM getters AddRef outputs. Resolve exact tracked identities before Release.
++ * Missing/released guest IDs must not be replaced by new guessed IDs. */
++static int
++npt_pipeline11_id(struct npt_context *ctx, void *object, uint32_t kind, uint64_t *id)
++{
++   *id = 0;
++   if (!object) return 0;
++   void *identity = npt_object_identity_of(object);
++   unsigned matches = 0;
++   hash_table_foreach(ctx->object_table, entry) {
++      struct npt_object *e = entry->data;
++      if (e->identity == identity && e->has_creation && e->creation.kind == kind) {
++         *id = e->id; matches++;
++      }
++   }
++   return matches == 1 ? 0 : ENOTSUP;
++}
++
++#define NPT_PIPELINE11_METHOD(object, name) NPT_COM_VTBL_FUNC( \
++   PFN_ID3D11DeviceContext_##name, npt_com_vtable(object), NPT_VTBL_ID3D11DeviceContext_##name)
++
++static int
++npt_pipeline11_capture(struct npt_context *ctx, void *object, uint8_t *bytes)
++{
++   PFN_ID3D11DeviceContext_VSGetShader get_vs = NPT_PIPELINE11_METHOD(object, VSGetShader);
++   PFN_ID3D11DeviceContext_PSGetShader get_ps = NPT_PIPELINE11_METHOD(object, PSGetShader);
++   PFN_ID3D11DeviceContext_OMGetRenderTargets get_targets = NPT_PIPELINE11_METHOD(object, OMGetRenderTargets);
++   PFN_ID3D11DeviceContext_RSGetViewports get_viewports = NPT_PIPELINE11_METHOD(object, RSGetViewports);
++   PFN_ID3D11DeviceContext_IAGetPrimitiveTopology get_topology = NPT_PIPELINE11_METHOD(object, IAGetPrimitiveTopology);
++   if (!get_vs || !get_ps || !get_targets || !get_viewports || !get_topology) return ENOSYS;
++   ID3D11VertexShader *vs = NULL;
++   ID3D11PixelShader *ps = NULL;
++   ID3D11RenderTargetView *targets[8] = {0};
++   ID3D11DepthStencilView *depth = NULL;
++   UINT vs_classes = 0, ps_classes = 0, count = 16;
++   D3D11_VIEWPORT viewports[16] = {0};
++   D3D11_PRIMITIVE_TOPOLOGY topology = 0;
++   get_vs(object, &vs, NULL, &vs_classes);
++   get_ps(object, &ps, NULL, &ps_classes);
++   get_targets(object, 8, targets, &depth);
++   get_viewports(object, &count, viewports);
++   get_topology(object, &topology);
++   int err = vs_classes || ps_classes || depth || count > 16 ? ENOTSUP : 0;
++   for (unsigned i = 1; i < 8; i++) if (targets[i]) err = ENOTSUP;
++   uint64_t ids[3];
++   if (!err) err = npt_pipeline11_id(ctx, vs, NPT_CREATION_VERTEX_SHADER11, &ids[0]);
++   if (!err) err = npt_pipeline11_id(ctx, ps, NPT_CREATION_PIXEL_SHADER11, &ids[1]);
++   if (!err) err = npt_pipeline11_id(ctx, targets[0], NPT_CREATION_RENDER_TARGET11, &ids[2]);
++   if (vs) npt_com_release(vs);
++   if (ps) npt_com_release(ps);
++   for (unsigned i = 0; i < 8; i++) if (targets[i]) npt_com_release(targets[i]);
++   if (depth) npt_com_release(depth);
++   if (err) return err;
++   npt_pipeline11_put(bytes, 1, 4);
++   npt_pipeline11_put(bytes+4, topology, 4);
++   npt_pipeline11_put(bytes+8, count, 4);
++   for (unsigned i = 0; i < 3; i++) npt_pipeline11_put(bytes+16+i*8, ids[i], 8);
++   for (unsigned i = 0; i < count; i++) {
++      float fields[] = { viewports[i].TopLeftX, viewports[i].TopLeftY,
++         viewports[i].Width, viewports[i].Height, viewports[i].MinDepth, viewports[i].MaxDepth };
++      for (unsigned j = 0; j < 6; j++) {
++         uint32_t bits; memcpy(&bits, &fields[j], 4);
++         npt_pipeline11_put(bytes+40+i*24+j*4, bits, 4);
++      }
++   }
++   struct npt_creation_record record = { .kind = NPT_CREATION_CONTEXT11_IMMEDIATE,
++      .payload = bytes, .payload_size = NPT_CREATION_CONTEXT11_STATE_SIZE };
++   return npt_creation_validate_context11(&record);
++}
++
++static int
++npt_pipeline11_restore(struct npt_context *ctx, void *object, const uint8_t *bytes)
++{
++   PFN_ID3D11DeviceContext_VSSetShader set_vs = NPT_PIPELINE11_METHOD(object, VSSetShader);
++   PFN_ID3D11DeviceContext_PSSetShader set_ps = NPT_PIPELINE11_METHOD(object, PSSetShader);
++   PFN_ID3D11DeviceContext_OMSetRenderTargets set_targets = NPT_PIPELINE11_METHOD(object, OMSetRenderTargets);
++   PFN_ID3D11DeviceContext_RSSetViewports set_viewports = NPT_PIPELINE11_METHOD(object, RSSetViewports);
++   PFN_ID3D11DeviceContext_IASetPrimitiveTopology set_topology = NPT_PIPELINE11_METHOD(object, IASetPrimitiveTopology);
++   if (!set_vs || !set_ps || !set_targets || !set_viewports || !set_topology) return ENOSYS;
++   void *objects[3] = {0};
++   uint32_t kinds[] = { NPT_CREATION_VERTEX_SHADER11, NPT_CREATION_PIXEL_SHADER11, NPT_CREATION_RENDER_TARGET11 };
++   for (unsigned i = 0; i < 3; i++) {
++      uint64_t id = npt_pipeline11_get(bytes+16+i*8, 8);
++      if (!id) continue;
++      struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
++      struct npt_object *e = entry ? entry->data : NULL;
++      if (!e || !e->host_ptr || !e->has_creation || e->creation.kind != kinds[i]) return EINVAL;
++      objects[i] = e->host_ptr;
++   }
++   UINT count = npt_pipeline11_get(bytes+8, 4);
++   D3D11_VIEWPORT viewports[16] = {0};
++   for (unsigned i = 0; i < count; i++) {
++      float fields[6];
++      for (unsigned j = 0; j < 6; j++) {
++         uint32_t bits = npt_pipeline11_get(bytes+40+i*24+j*4, 4);
++         memcpy(&fields[j], &bits, 4);
++      }
++      viewports[i] = (D3D11_VIEWPORT) { fields[0], fields[1], fields[2], fields[3], fields[4], fields[5] };
++   }
++   set_vs(object, objects[0], NULL, 0);
++   set_ps(object, objects[1], NULL, 0);
++   set_targets(object, objects[2] ? 1 : 0, (ID3D11RenderTargetView **)&objects[2], NULL);
++   set_viewports(object, count, viewports);
++   set_topology(object, npt_pipeline11_get(bytes+4, 4));
++   return 0;
++}
++#undef NPT_PIPELINE11_METHOD

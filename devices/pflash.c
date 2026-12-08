@@ -208,6 +208,12 @@ static void init_cfi_table(HvPflash *f) {
 
 HvPflash *hv_pflash_create(HvMachine *m, uint64_t pa, const char *path, int readonly) {
     int flags = readonly ? O_RDONLY : O_RDWR;
+#ifdef __ANDROID__
+    int volatile_vars = m->protected_session == 1 && !readonly;
+    if (volatile_vars) flags = O_RDONLY;
+#else
+    int volatile_vars = 0;
+#endif
     int fd = open(path, flags);
     if (fd < 0 && !readonly) fd = open(path, O_RDONLY), readonly = 1;
     if (fd < 0) return NULL;
@@ -246,9 +252,11 @@ HvPflash *hv_pflash_create(HvMachine *m, uint64_t pa, const char *path, int read
 
     init_cfi_table(f);
 
-    if (readonly) {
+    if (readonly || volatile_vars) {
         close(f->fd);
         f->fd = -1;
+    }
+    if (readonly) {
         hv_machine_add_ram(m, pa, f->size, f->data, 1);
     } else {
         hv_machine_add_mmio(m, pa, f->size, f, pflash_read, pflash_write, "pflash-vars");

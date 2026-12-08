@@ -5,6 +5,9 @@
 
 #include "cpu.h"
 
+#define HV_GUEST_CNTFRQ 24000000ull
+#define HV_GUEST_CTR   0x9444c004ull /* 64-byte lines, PIPT I-cache, IDC */
+
 /* MRS, MSR (register and immediate), and SYS (DC, IC, TLBI, AT).
    Each returns 1 if the block must leave. */
 int hv_sysreg_mrs(HvCpu *cpu, uint32_t insn, uint64_t pc);

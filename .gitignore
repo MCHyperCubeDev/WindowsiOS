@@ -41,3 +41,16 @@ ios/DerivedData/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Android local toolchains, IDE files, output and signing material
+.cache/
+android/.gradle/
+android/.kotlin/
+android/.cxx/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+*.jks
+*.keystore
+*.apk
+*.aab

@@ -2,6 +2,7 @@
 #define HENGEVM_GICV3_H
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "machine.h"
@@ -59,6 +60,7 @@ void hv_gicv2m_create(HvMachine *m, HvGic *g, uint64_t pa, int spi_base, int num
 HvGicIts *hv_gicv3_its_create(HvMachine *m, HvGic *g, uint64_t pa);
 void hv_gicv3_its_msi(HvGicIts *its, uint32_t devid, uint32_t eventid);
 void hv_gicv3_its_reset(HvGicIts *its);
+void *hv_gicv3_its_state(HvGicIts *its, size_t *size);
 /* Drive an SPI's input line (32+). */
 void hv_gicv3_set_irq(HvGic *g, int intid, int level);
 /* Drive one CPU's PPI (16-31). */

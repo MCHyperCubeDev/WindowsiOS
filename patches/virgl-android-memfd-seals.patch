@@ -1,0 +1,55 @@
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -419,13 +419,15 @@
+ static bool
+-validate_resource_fd_shm(int fd, uint64_t expected_size)
++validate_resource_fd_shm(int fd, uint64_t expected_size, UNUSED bool require_seals)
+ {
+-#if defined(HAVE_MEMFD_CREATE)
++#if defined(HAVE_MEMFD_CREATE) || defined(__ANDROID__)
+-   static const int blocked_seals = F_SEAL_WRITE;
++   if (require_seals) {
++      static const int blocked_seals = F_SEAL_WRITE;
+ 
+-   const int seals = fcntl(fd, F_GET_SEALS);
+-   if (seals & blocked_seals) {
+-      proxy_log("failed to validate shm seals(%d): blocked(%d)", seals, blocked_seals);
+-      return false;
++      const int seals = fcntl(fd, F_GET_SEALS);
++      if (seals < 0 || (seals & blocked_seals)) {
++         proxy_log("failed to validate shm seals(%d): blocked(%d)", seals, blocked_seals);
++         return false;
++      }
+    }
+ #endif
+ 
+@@ -446,7 +448,7 @@
+ static inline int
+ add_required_seals_to_fd(int fd)
+ {
+-#if defined(HAVE_MEMFD_CREATE)
++#if defined(HAVE_MEMFD_CREATE) || defined(__ANDROID__)
+    return fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW);
+ #else
+    // if memfd_create is not available pretend file sealing worked
+@@ -528,10 +530,15 @@
+       reply_fd_valid = true;
+       break;
+-   case VIRGL_RESOURCE_FD_SHM:
+-      /* validate the seals and size here */
+-      reply_fd_valid = !add_required_seals_to_fd(reply_fd) &&
+-                       validate_resource_fd_shm(reply_fd, blob_size);
++   case VIRGL_RESOURCE_FD_SHM: {
++      bool require_seals = true;
++#ifdef __ANDROID__
++      /* Neptune can export ashmem; Venus must return a sealable memfd. */
++      require_seals = ctx->capset_id == VIRTGPU_DRM_CAPSET_VENUS;
++#endif
++      reply_fd_valid = (!require_seals || !add_required_seals_to_fd(reply_fd)) &&
++                       validate_resource_fd_shm(reply_fd, blob_size, require_seals);
+       break;
++   }
+    default:
+       break;
+    }

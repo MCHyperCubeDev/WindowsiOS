@@ -9,7 +9,7 @@
 typedef struct HvHelperInfo {
     uint64_t pc;
     uint32_t insn;
-    uint32_t op;
+    uint32_t op; /* low 4 bits: helper, 7:4: memory fallback origin, upper bits: refill/retry */
 } HvHelperInfo;
 
 enum {
@@ -26,6 +26,10 @@ enum {
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
 };
 
+#ifdef __ANDROID__
+_Static_assert(HV_OP_EXCEPTION == 5 && HV_OP_ERET == 6, "host/enter.S helper ABI");
+#endif
+
 #define HV_MAX_BLOCK_INSNS 128
 
 /* Translates guest code starting at b->va (b->pa, b->flags filled in) into the
@@ -34,8 +38,9 @@ enum {
    Returns -1 if the JIT region is full. */
 int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 /* The same in two steps, so CPUs translate in parallel: emit into this
-   thread's buffer (no lock needed), then place it in the JIT region (under the
-   translation lock). place returns -1 if the region is full. */
+   thread's buffer, then place it in atomically reserved JIT space (also without
+   the translation lock). Only publication needs the lock; reset requires all
+   translators to be parked. place returns -1 if the region is full. */
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_last_words(void);

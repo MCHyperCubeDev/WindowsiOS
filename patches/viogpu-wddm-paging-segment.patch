@@ -1,0 +1,58 @@
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -911,19 +911,22 @@
+ // The segment topology shared by DXGKQAITYPE_QUERYSEGMENT3 and 4: segment 1
+ // is the CPU-invisible aperture, optional segment 2 the CPU-visible host
+ // shmem window.
+-template <typename SEGMENTOUT> static void FillPagingBufferInfo(SEGMENTOUT *pSegmentInfo)
+-{
++template <typename SEGMENTOUT> static NTSTATUS FillPagingBufferInfo(SEGMENTOUT *pSegmentInfo, UINT nbSegments)
++{
++    if (nbSegments < 2)
++    {
++        return STATUS_NOT_SUPPORTED;
++    }
+     // Room for the monitored-fence deferral to stamp a VIOGPU_DMA_PRIVATE
+     // into each paging buffer's private data (SIGNAL_MONITORED_FENCE); 0
+     // forces the build-time early write and pollers see fence values before
+     // the GPU work completes.
+     pSegmentInfo->PagingBufferPrivateDataSize = sizeof(VIOGPU_DMA_PRIVATE);
+-    // 0 = paging buffers from SYSTEM memory.  Segment 1 is the CPU-INVISIBLE
+-    // aperture: pointing the paging pool there leaves
+-    // VIDMM_DMA_POOL::BeginCPUAccess with nothing to map, and every TDR's
+-    // debug-info collection bugchecks 0x7E instead of recovering.
+-    pSegmentInfo->PagingBufferSegmentId = 0;
++    // GpuMmu paging needs an allocation object; segment 0 leaves it NULL on
++    // Windows 22621. Segment 2 is CPU-visible, unlike aperture segment 1.
++    pSegmentInfo->PagingBufferSegmentId = 2;
+     pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
++    return STATUS_SUCCESS;
+ }
+ 
+ template <typename DESC> static void FillApertureSegment(DESC *pDesc)
+@@ -1111,7 +1114,11 @@
+                 if (pSegmentInfo->pSegmentDescriptor)
+                 {
+                     RtlZeroMemory(pSegmentInfo->pSegmentDescriptor, sizeof(DXGK_SEGMENTDESCRIPTOR3) * nbSegments);
+-                    FillPagingBufferInfo(pSegmentInfo);
++                    NTSTATUS status = FillPagingBufferInfo(pSegmentInfo, nbSegments);
++                    if (!NT_SUCCESS(status))
++                    {
++                        return status;
++                    }
+                     FillApertureSegment(&pSegmentInfo->pSegmentDescriptor[0]);
+                     if (nbSegments == 2)
+                     {
+@@ -1151,7 +1158,11 @@
+                 }
+ 
+                 pSegmentInfo->NbSegment = nbSegments;
+-                FillPagingBufferInfo(pSegmentInfo);
++                NTSTATUS status = FillPagingBufferInfo(pSegmentInfo, nbSegments);
++                if (!NT_SUCCESS(status))
++                {
++                    return status;
++                }
+ 
+                 // pSegmentDescriptor is a BYTE* stride array: dxgkrnl OWNS
+                 // SegmentDescriptorStride (its per-element size, matching the

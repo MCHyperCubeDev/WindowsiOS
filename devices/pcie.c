@@ -193,6 +193,10 @@ static uint64_t ecam_read(void *opaque, uint64_t off, unsigned size) {
     if (!d) return size == 8 ? ~0ull : (1ull << (size * 8)) - 1;
     uint64_t v = 0;
     memcpy(&v, d->config + reg, size > 4096 - reg ? 4096 - reg : size);
+    if (getenv("HV_VIRTIO_CFG_LOG") &&
+        get16(d->config) == 0x1af4 && get16(d->config + 2) == 0x1043)
+        fprintf(stderr, "virtio-serial: pci read %03x (%u) = %llx\n",
+                reg, size, (unsigned long long)v);
     if (getenv("HV_PCI_LOG") && slot == (uint32_t)atoi(getenv("HV_PCI_LOG")))
         fprintf(stderr, "pci %u: read %03x (%u) = %llx\n", slot, reg, size, (unsigned long long)v);
     return v;
@@ -203,6 +207,10 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
     HvPciDev *d = bus == 0 && fn == 0 ? p->dev[slot] : NULL;
     if (!d) return;
+    if (getenv("HV_VIRTIO_CFG_LOG") &&
+        get16(d->config) == 0x1af4 && get16(d->config + 2) == 0x1043)
+        fprintf(stderr, "virtio-serial: pci write %03x (%u) = %llx\n",
+                reg, size, (unsigned long long)v);
     if (getenv("HV_PCI_LOG") && slot == (uint32_t)atoi(getenv("HV_PCI_LOG")))
         fprintf(stderr, "pci %u: write %03x (%u) = %llx\n", slot, reg, size, (unsigned long long)v);
     uint16_t old_cmd = get16(d->config + PCI_COMMAND);
@@ -211,6 +219,10 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         uint8_t w = d->wmask[reg + i], b = (uint8_t)(v >> (i * 8));
         d->config[reg + i] = (uint8_t)((d->config[reg + i] & ~w) | (b & w));
     }
+    if (old_cmd != get16(d->config + PCI_COMMAND) &&
+        get16(d->config) == 0x1af4 && get16(d->config + 2) == 0x1050)
+        fprintf(stderr, "virtio-gpu: PCI command %04x -> %04x\n",
+                old_cmd, get16(d->config + PCI_COMMAND));
     uint16_t new_msix = d->msix_cap ? get16(d->config + d->msix_cap + 2) : 0;
     if (((old_cmd ^ get16(d->config + PCI_COMMAND)) & CMD_INTX_DISABLE) || ((old_msix ^ new_msix) & 0x8000u)) {
         int level = (get16(d->config + PCI_STATUS) & STATUS_INTX) != 0;
@@ -220,14 +232,15 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     if (d->on_config_write) d->on_config_write(d);
 }
 
-static HvPciDev *bar_lookup(HvPcie *p, uint64_t pa, int *bar, uint64_t *off) {
+static HvPciDev *bar_lookup(HvPcie *p, uint64_t pa, unsigned size, int *bar, uint64_t *off) {
     for (int s = 0; s < HV_PCI_SLOTS; s++) {
         HvPciDev *d = p->dev[s];
         if (!d || !(get16(d->config + PCI_COMMAND) & CMD_MEMORY)) continue;
         for (int b = 0; b < 6; b++) {
             if (!d->bar_size[b]) continue;
             uint64_t base = hv_pci_bar_addr(d, b);
-            if (base && pa - base < d->bar_size[b]) {
+            if (base && pa >= base && pa - base < d->bar_size[b] &&
+                size <= d->bar_size[b] - (pa - base)) {
                 *bar = b;
                 *off = pa - base;
                 return d;
@@ -265,7 +278,7 @@ static int msix_bar_access(HvPciDev *d, int bar, uint64_t boff, uint64_t *val, u
 static uint64_t dispatch_bar_read(HvPcie *p, uint64_t pa, unsigned size) {
     int bar;
     uint64_t boff, v = 0;
-    HvPciDev *d = bar_lookup(p, pa, &bar, &boff);
+    HvPciDev *d = bar_lookup(p, pa, size, &bar, &boff);
     if (!d) return ~0ull;
     if (msix_bar_access(d, bar, boff, &v, size, 0)) return v;
     if (!d->bar_read) return ~0ull;
@@ -275,7 +288,7 @@ static uint64_t dispatch_bar_read(HvPcie *p, uint64_t pa, unsigned size) {
 static void dispatch_bar_write(HvPcie *p, uint64_t pa, uint64_t v, unsigned size) {
     int bar;
     uint64_t boff;
-    HvPciDev *d = bar_lookup(p, pa, &bar, &boff);
+    HvPciDev *d = bar_lookup(p, pa, size, &bar, &boff);
     if (!d) return;
     if (msix_bar_access(d, bar, boff, &v, size, 1)) return;
     if (d->bar_write) d->bar_write(d, bar, boff, v, size);

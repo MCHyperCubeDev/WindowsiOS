@@ -20,6 +20,8 @@
 #include "pl061.h"
 #include "hda.h"
 #include "virtio_net.h"
+#include "virtio_gpu.h"
+#include "virtio_serial.h"
 #include "virtio_snd.h"
 #include "xhci.h"
 
@@ -42,6 +44,12 @@
 #define WINVIRT_RAM_PA        0x40000000ULL
 #define WINVIRT_PCIE_ECAM_PA  0x4010000000ULL
 #define WINVIRT_PCIE_ECAM_SZ  0x10000000ULL
+
+/* The current board exposes one contiguous RAM bank below the high PCI aperture. */
+static inline int hv_winvirt_ram_layout_valid(uint64_t bytes) {
+    return bytes && bytes <= WINVIRT_PCIE_ECAM_PA - WINVIRT_RAM_PA &&
+        !(bytes & ((1ull << 20) - 1));
+}
 #define WINVIRT_PCIE_HIGH_PA  0x8000000000ULL
 #define WINVIRT_PCIE_HIGH_SZ  0x8000000000ULL
 
@@ -74,6 +82,8 @@ typedef struct HvWinVirt {
     HvFbDisplay *fb;
     HvPcie *pcie;
     HvVirtioNet *net;
+    HvVirtioGpu *gpu;
+    HvVirtioSerial *serial;
     HvNvme *nvme0;
     HvNvme *nvme1;
     HvXhci *usb;
@@ -81,14 +91,18 @@ typedef struct HvWinVirt {
     HvVirtioSnd *snd;
 
     uint32_t ged_events;
+    int gpu_resume_required;
     void (*poll)(void);
 } HvWinVirt;
 
 uint8_t *hv_alloc_no_footprint(uint64_t size);
 int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_t ram_size,
                       void *prealloc_ram, const char *code_fd_path, const char *vars_fd_path,
-                      HvDisk *disk0, HvDisk *disk1, const uint8_t mac[6], int enable_sound);
+                      HvDisk *disk0, HvDisk *disk1, const uint8_t mac[6], int enable_sound,
+                      const HvPlatformInfo *platform);
 void hv_winvirt_reset_cpu(HvWinVirt *b);
+/* CPU threads must be stopped before resetting the devices. */
+void hv_winvirt_reset_devices(HvWinVirt *b);
 void hv_winvirt_power_button(HvWinVirt *b);
 
 #endif

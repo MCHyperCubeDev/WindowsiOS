@@ -1,0 +1,33 @@
+diff --git a/ArmVirtPkg/ArmVirtQemu.dsc b/ArmVirtPkg/ArmVirtQemu.dsc
+--- a/ArmVirtPkg/ArmVirtQemu.dsc
++++ b/ArmVirtPkg/ArmVirtQemu.dsc
+@@ -551,7 +551,6 @@
+   #
+   # Video support
+   #
+   OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+-  OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
+   OvmfPkg/PlatformDxe/Platform.inf
+ 
+diff --git a/ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc b/ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc
+--- a/ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc
++++ b/ArmVirtPkg/ArmVirtQemuFvMain.fdf.inc
+@@ -160,7 +160,6 @@
+   #
+   # Video support
+   #
+   INF OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
+-  INF OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
+   INF OvmfPkg/PlatformDxe/Platform.inf
+ 
+diff --git a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
+--- a/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
++++ b/OvmfPkg/QemuRamfbDxe/QemuRamfb.c
+@@ -127,5 +127,6 @@
+   Config.Address = SwapBytes64 (mQemuRamfbMode.FrameBufferBase);
+   Config.FourCC  = SwapBytes32 (RAMFB_FORMAT);
+-  Config.Flags   = SwapBytes32 (0);
++  // WindowsiOS: RAMFB is the only firmware GOP, so VirtIO commands come from the OS.
++  Config.Flags   = SwapBytes32 (0x57494f53);
+   Config.Width   = SwapBytes32 (ModeInfo->HorizontalResolution);
+   Config.Height  = SwapBytes32 (ModeInfo->VerticalResolution);
