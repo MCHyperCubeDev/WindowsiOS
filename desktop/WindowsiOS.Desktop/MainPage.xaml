@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page x:Class="WindowsiOS_Desktop.MainPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid Padding="20" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <CommandBar DefaultLabelPosition="Right" HorizontalContentAlignment="Left">
+            <CommandBar.Content><TextBlock Text="WindowsiOS" Style="{StaticResource TitleTextBlockStyle}" Margin="0,0,24,0"/></CommandBar.Content>
+            <AppBarButton x:Name="StartButton" x:Uid="Start" Icon="Play" Click="StartVm" AutomationProperties.AutomationId="StartVmButton"/>
+            <AppBarButton x:Name="StopButton" x:Uid="Stop" Icon="Stop" Click="StopVm" IsEnabled="False" AutomationProperties.AutomationId="StopVmButton"/>
+            <AppBarButton x:Name="PauseButton" x:Uid="Pause" Icon="Pause" Click="PauseVm" IsEnabled="False" AutomationProperties.AutomationId="PauseVmButton"/>
+            <AppBarButton x:Name="EscapeButton" x:Uid="Escape" Icon="Back" Click="SendEscape" IsEnabled="False" AutomationProperties.AutomationId="EscapeButton"/>
+            <AppBarSeparator/>
+            <AppBarButton x:Uid="CopyLog" Icon="Copy" Click="CopyLog" AutomationProperties.AutomationId="CopyLogButton"/>
+            <AppBarButton x:Uid="ExportLog" Icon="Save" Click="ExportLog" AutomationProperties.AutomationId="ExportLogButton"/>
+            <AppBarButton x:Uid="ClearLog" Icon="Clear" Click="ClearLog" AutomationProperties.AutomationId="ClearLogButton"/>
+        </CommandBar>
+        <StackPanel Grid.Row="1" Spacing="8">
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBox x:Name="IsoPath" x:Uid="IsoPath" AutomationProperties.AutomationId="IsoPathBox"/>
+            <Button Grid.Column="1" x:Name="BrowseButton" x:Uid="Browse" Click="BrowseIso" AutomationProperties.AutomationId="BrowseIsoButton"/>
+            <CheckBox Grid.Column="2" x:Name="FirmwareMenu" x:Uid="FirmwareMenu" VerticalAlignment="Bottom" AutomationProperties.AutomationId="FirmwareMenuCheckBox"/>
+          </Grid>
+          <Expander x:Name="ConfigurationPanel" x:Uid="Configuration" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" IsExpanded="True">
+            <Grid ColumnSpacing="12" RowSpacing="8">
+              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <NumberBox x:Name="MemorySize" x:Uid="MemorySize" Value="2048" Minimum="512" Maximum="65536" SmallChange="64"
+                           SpinButtonPlacementMode="Inline" AutomationProperties.AutomationId="MemoryMiBBox"/>
+                <NumberBox Grid.Column="1" x:Name="JitSize" x:Uid="JitSize" Value="256" Minimum="32" Maximum="2048" SmallChange="16"
+                           SpinButtonPlacementMode="Inline" AutomationProperties.AutomationId="JitMiBBox"/>
+                <NumberBox Grid.Column="2" x:Name="CpuCount" x:Uid="CpuCount" Value="4" Minimum="1" Maximum="32" SmallChange="1"
+                           SpinButtonPlacementMode="Inline" AutomationProperties.AutomationId="CpuCountBox"/>
+              </Grid>
+              <TextBox Grid.Row="1" x:Name="DiskPath" x:Uid="DiskPath" AutomationProperties.AutomationId="SystemDiskPathBox"/>
+              <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Bottom">
+                <Button x:Uid="BrowseDisk" Click="BrowseDisk" AutomationProperties.AutomationId="BrowseDiskButton"/>
+                <Button x:Uid="CreateDisk" Click="CreateDisk" AutomationProperties.AutomationId="CreateDiskButton"/>
+              </StackPanel>
+              <CheckBox Grid.Row="1" Grid.Column="2" x:Name="DiskReadOnly" x:Uid="DiskReadOnly" IsChecked="True"
+                        VerticalAlignment="Bottom" AutomationProperties.AutomationId="DiskReadOnlyCheckBox"/>
+              <TextBox Grid.Row="2" x:Name="QemuPath" x:Uid="QemuPath" AutomationProperties.AutomationId="QemuPathBox"/>
+              <Button Grid.Row="2" Grid.Column="1" x:Uid="BrowseQemu" Click="BrowseQemu" VerticalAlignment="Bottom"
+                      AutomationProperties.AutomationId="BrowseQemuButton"/>
+              <TextBox Grid.Row="3" x:Name="PortForwards" x:Uid="PortForwards" AcceptsReturn="True" MaxHeight="100"
+                       AutomationProperties.AutomationId="PortForwardsBox"/>
+              <CheckBox Grid.Row="3" Grid.Column="1" x:Name="NetworkEnabled" x:Uid="NetworkEnabled" IsChecked="True"
+                        VerticalAlignment="Bottom" AutomationProperties.AutomationId="NetworkEnabledCheckBox"/>
+              <CheckBox Grid.Row="3" Grid.Column="2" x:Name="AudioEnabled" x:Uid="AudioEnabled" IsChecked="True"
+                        VerticalAlignment="Bottom" AutomationProperties.AutomationId="AudioEnabledCheckBox"/>
+            </Grid>
+          </Expander>
+        </StackPanel>
+        <Grid Grid.Row="2" ColumnSpacing="16">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid Background="Black">
+                <SwapChainPanel x:Name="VmSurface" SizeChanged="ResizeSurface"
+                                CompositionScaleChanged="SurfaceScaleChanged"
+                                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+                <UserControl x:Name="DisplayInput" x:Uid="DisplayInput" IsTabStop="True" UseSystemFocusVisuals="True"
+                             HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                             PreviewKeyDown="GuestKeyDown" PreviewKeyUp="GuestKeyUp" LostFocus="ReleaseInput"
+                             PointerPressed="GuestPointerPressed" PointerMoved="GuestPointerMoved"
+                             PointerReleased="GuestPointerReleased" PointerWheelChanged="GuestPointerWheel"
+                             PointerCaptureLost="GuestPointerLost" AutomationProperties.AutomationId="VmDisplay">
+                    <Grid Background="Transparent"/>
+                </UserControl>
+                <TextBlock x:Name="DisplayHint" x:Uid="DisplayHint" IsHitTestVisible="False" Foreground="White"
+                           HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap"/>
+            </Grid>
+            <Grid Grid.Column="1" RowSpacing="8" MinWidth="220">
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <TextBlock x:Uid="LogTitle" Style="{StaticResource SubtitleTextBlockStyle}"/>
+                <TextBox Grid.Row="1" x:Name="LogBox" x:Uid="LogBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" IsSpellCheckEnabled="False"
+                         FontFamily="Consolas" FontSize="12" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                         AutomationProperties.AutomationId="VmLogBox"/>
+                <CheckBox Grid.Row="2" x:Name="FollowLog" x:Uid="FollowLog" IsChecked="True" AutomationProperties.AutomationId="FollowLogCheckBox"/>
+            </Grid>
+        </Grid>
+        <StackPanel Grid.Row="3" Spacing="4">
+            <TextBlock x:Name="StatusText" x:Uid="IdleStatus" TextWrapping="Wrap" AutomationProperties.AutomationId="VmStatus"/>
+            <TextBlock x:Uid="BackendStatus" Opacity="0.65" TextWrapping="Wrap"/>
+        </StackPanel>
+    </Grid>
+</Page>

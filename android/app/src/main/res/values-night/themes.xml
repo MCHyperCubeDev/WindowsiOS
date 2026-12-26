@@ -1,0 +1,24 @@
+<resources>
+    <style name="Theme.WindowsArm64" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#C9BFFF</item>
+        <item name="colorOnPrimary">#302775</item>
+        <item name="colorPrimaryContainer">#473E8C</item>
+        <item name="colorOnPrimaryContainer">#E6DEFF</item>
+        <item name="colorSecondary">#CAC3DC</item>
+        <item name="colorOnSecondary">#322D41</item>
+        <item name="colorSecondaryContainer">#494458</item>
+        <item name="colorOnSecondaryContainer">#E7DFF8</item>
+        <item name="colorSurface">#141218</item>
+        <item name="colorOnSurface">#E6E0E9</item>
+        <item name="colorOnSurfaceVariant">#CAC4D0</item>
+        <item name="colorSurfaceContainerLow">#1D1B20</item>
+        <item name="colorOutline">#938F99</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">?attr/colorSurface</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">?attr/colorSurface</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

@@ -111,7 +111,7 @@ typedef struct HvHda {
     uint32_t mic_cfg;
 
     /* Lock-free SPSC PCM rings (always 48 kHz or active stream rate S16LE stereo) */
-    uint8_t *tx_ring; /* Guest Speaker -> Host CoreAudio Output */
+    uint8_t *tx_ring; /* Guest Speaker -> Host audio output */
     _Atomic uint64_t tx_written;
     _Atomic uint64_t tx_consumed;
     _Atomic uint32_t out_rate_hz;
@@ -130,7 +130,7 @@ typedef struct HvHda {
 HvHda *hv_hda_create(HvMachine *m, HvPcie *bus);
 void hv_hda_poll(HvHda *d);
 
-/* Host CoreAudio Output render callback: pulls S16LE interleaved stereo/mono at stream rate. */
+/* Host audio render callback: pulls S16LE interleaved stereo at stream rate. */
 uint32_t hv_hda_pull_playback(HvHda *d, void *dst, uint32_t bytes);
 
 /* Host CoreAudio Input capture callback: pushes S16LE interleaved stereo at stream rate. */

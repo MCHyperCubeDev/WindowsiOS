@@ -1,0 +1,94 @@
+diff --git a/src/virgl_fence.c b/src/virgl_fence.c
+index 801c805..8174ec2 100644
+--- a/src/virgl_fence.c
++++ b/src/virgl_fence.c
+@@ -26,7 +26,8 @@ struct virgl_fence {
+ 
+ static struct virgl_fence last_signalled_fence = { .fd = -1 };
+ static struct hash_table_u64 *virgl_fence_table;
+-static mtx_t virgl_fence_table_lock;
++static mtx_t virgl_fence_table_lock = _MTX_INITIALIZER_NP;
++static unsigned virgl_fence_table_users;
+ 
+ static void virgl_fence_table_cleanup_cb(struct hash_entry *entry)
+ {
+@@ -39,28 +40,40 @@ static void virgl_fence_table_cleanup_cb(struct hash_entry *entry)
+ void
+ virgl_fence_table_cleanup(void)
+ {
++   mtx_lock(&virgl_fence_table_lock);
++   if (!virgl_fence_table_users || --virgl_fence_table_users) {
++      mtx_unlock(&virgl_fence_table_lock);
++      return;
++   }
++
+    _mesa_hash_table_u64_destroy(virgl_fence_table,
+                                 virgl_fence_table_cleanup_cb);
+ 
+    virgl_fence_table = NULL;
+ 
+-   mtx_destroy(&virgl_fence_table_lock);
+-
+    if (last_signalled_fence.fd >= 0)
+       close(last_signalled_fence.fd);
++   last_signalled_fence.id = 0;
++   last_signalled_fence.fd = -1;
++   mtx_unlock(&virgl_fence_table_lock);
+ }
+ 
+ int
+ virgl_fence_table_init(void)
+ {
+-   virgl_fence_table = _mesa_hash_table_u64_create(NULL);
+-   if (!virgl_fence_table)
+-      return -ENOMEM;
+-
+-   mtx_init(&virgl_fence_table_lock, mtx_plain);
++   mtx_lock(&virgl_fence_table_lock);
++   if (!virgl_fence_table_users) {
++      virgl_fence_table = _mesa_hash_table_u64_create(NULL);
++      if (!virgl_fence_table) {
++         mtx_unlock(&virgl_fence_table_lock);
++         return -ENOMEM;
++      }
+ 
+-   last_signalled_fence.id = 0;
+-   last_signalled_fence.fd = -1;
++      last_signalled_fence.id = 0;
++      last_signalled_fence.fd = -1;
++   }
++   virgl_fence_table_users++;
++   mtx_unlock(&virgl_fence_table_lock);
+ 
+    return 0;
+ }
+@@ -113,6 +126,9 @@ virgl_fence_set_fd_locked(uint64_t fence_id, int fd)
+ {
+    struct virgl_fence *fence;
+ 
++   if (!virgl_fence_table)
++      return -EINVAL;
++
+    /* walk up all fences and retire signaled ones */
+    hash_table_u64_call_foreach(virgl_fence_table,
+                                virgl_fence_table_retire_cb, NULL);
+@@ -174,7 +190,8 @@ virgl_fence_get_fd(uint64_t fence_id)
+ 
+    mtx_lock(&virgl_fence_table_lock);
+ 
+-   fence = _mesa_hash_table_u64_search(virgl_fence_table, fence_id);
++   fence = virgl_fence_table ?
++      _mesa_hash_table_u64_search(virgl_fence_table, fence_id) : NULL;
+    if (fence)
+       fd = os_dupfd_cloexec(fence->fd);
+ 
+@@ -188,6 +205,9 @@ virgl_fence_get_fd(uint64_t fence_id)
+ static int
+ virgl_fence_take_fd_locked(uint64_t fence_id)
+ {
++   if (!virgl_fence_table)
++      return -1;
++
+    struct virgl_fence *fence =
+       _mesa_hash_table_u64_search(virgl_fence_table, fence_id);
+    if (!fence)

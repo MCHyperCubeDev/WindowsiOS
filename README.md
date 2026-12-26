@@ -200,7 +200,11 @@ Windows 11 24H2 refuses FDT/DeviceTree boot and demands a compliant ServerReady/
 
 ## Building, Provisioning & Deploying
 
-> **Note:** No disk images (`*.img`, `*.hvsparse`), UEFI firmware binaries (`*.fd`), or Windows/driver ISOs (`*.esd`, `*.iso`, `*.exe`) are stored in git. All large artifacts live exclusively inside `work/` and `build/` (enforced by [`.gitignore`](.gitignore)).
+Experimental Snapdragon 8 Gen 3 / Android ARM64 port: see
+[`android/README.md`](android/README.md) for the offline G-drive build, wireless
+ADB tests, supported VM files and current bring-up limitations.
+
+> **Note:** Disk images and Windows/driver installer payloads are not stored in git. The Android APK includes one redistributable AArch64 UEFI image and its notices under `android/app/src/main/assets/firmware/`; other firmware and large artifacts remain in ignored staging directories (enforced by [`.gitignore`](.gitignore)).
 
 ### Prerequisites
 - macOS on Apple Silicon (`M1` or newer; developed on M5 Pro) with Xcode, `xcodegen`, `meson`, `ninja`, `pkg-config`, `libslirp`, `llvm`/`lld` (for compiling freestanding `AArch64` Win32 guest helpers), and Python 3.

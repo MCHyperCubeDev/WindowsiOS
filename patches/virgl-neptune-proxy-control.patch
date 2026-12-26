@@ -1,0 +1,281 @@
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -710,6 +710,33 @@
+    free(ctx);
+ }
+ 
++int
++proxy_context_neptune_creation_control(struct virgl_context *base, bool import,
++                                        uint64_t tag, int fd)
++{
++   struct proxy_context *ctx = (struct proxy_context *)base;
++   if (ctx->capset_id != VIRTGPU_DRM_CAPSET_NEPTUNE)
++      return ENOTSUP;
++   if (fd < 0)
++      return EBADF;
++   /* A live out-of-band dispatcher cannot hold an exclusive control lease.
++    * Do not detach it or weaken the worker's ring/background/resource checks.
++    */
++   if (ctx->fence_socket_fd >= 0)
++      return EBUSY;
++
++   struct render_context_op_creation_request req;
++   memset(&req, 0, sizeof(req));
++   req.header.op = import ? RENDER_CONTEXT_OP_IMPORT_CREATIONS :
++                            RENDER_CONTEXT_OP_EXPORT_CREATIONS;
++   req.protocol_tag = tag;
++   struct render_context_op_creation_reply reply;
++   if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &fd, 1) ||
++       !proxy_socket_receive_reply(&ctx->socket, &reply, sizeof(reply)))
++      return EIO;
++   return reply.error < 0 ? EPROTO : reply.error;
++}
++
+ static void
+ proxy_context_init_base(struct proxy_context *ctx)
+ {
+@@ -723,6 +750,7 @@
+    ctx->base.get_fencing_fd = proxy_context_get_fencing_fd;
+    ctx->base.retire_fences = proxy_context_retire_fences;
+    ctx->base.submit_fence = proxy_context_submit_fence;
++   ctx->base.neptune_creation_control = proxy_context_neptune_creation_control;
+ }
+ 
+ static bool
+diff --git a/src/proxy/proxy_context.h b/src/proxy/proxy_context.h
+--- a/src/proxy/proxy_context.h
++++ b/src/proxy/proxy_context.h
+@@ -77,4 +77,8 @@
+    } sync_thread;
+ };
+ 
++/* Caller owns serialization with all other operations on this context. */
++int proxy_context_neptune_creation_control(struct virgl_context *base, bool import,
++                                            uint64_t tag, int fd);
++
+ #endif /* PROXY_CONTEXT_H */
+diff --git a/src/virgl_context.h b/src/virgl_context.h
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -133,6 +133,12 @@
+                        uint32_t ring_idx,
+                        uint64_t fence_id);
+ 
++   /* Experimental Hv private restricted Neptune creation archive control.
++    * Serialized with context submission/destruction by the caller; positive errno.
++    */
++   int (*neptune_creation_control)(struct virgl_context *ctx, bool import,
++                                    uint64_t tag, int fd);
++
+    /* For DRM native contexts, return the device fd: */
+    int (*get_device_fd)(struct virgl_context *ctx);
+ 
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -43,6 +43,9 @@
+ #include "vkr_allocator.h"
+ #include "drm_renderer.h"
+ #include "proxy/proxy_renderer.h"
++#ifdef ENABLE_NEPTUNE
++#include "neptune/npt_renderer.h"
++#endif
+ #include "vrend/vrend_renderer.h"
+ #include "vrend/vrend_winsys.h"
+ 
+@@ -79,6 +82,51 @@
+ };
+ 
+ static struct global_state state;
++
++/* Embedder pins the same build/backend contract in the client and worker. */
++#ifndef NPT_CREATION_CONTRACT_TAG
++#define NPT_CREATION_CONTRACT_TAG 0
++#endif
++
++uint64_t
++virgl_renderer_neptune_creation_contract_tag(void)
++{
++#ifdef ENABLE_NEPTUNE
++   return NPT_CREATION_CONTRACT_TAG;
++#else
++   return 0;
++#endif
++}
++
++int
++virgl_renderer_neptune_creation_control(uint32_t ctx_id, int import,
++                                         uint64_t tag, int fd)
++{
++   if (import != 0 && import != 1)
++      return EINVAL;
++   if (fd < 0)
++      return EBADF;
++   struct virgl_context *ctx = state.context_initialized ?
++      virgl_context_lookup(ctx_id) : NULL;
++   if (ctx) {
++      if (ctx->capset_id != VIRTGPU_DRM_CAPSET_NEPTUNE ||
++          !ctx->neptune_creation_control)
++         return ENOTSUP;
++      return ctx->neptune_creation_control(ctx, import, tag, fd);
++   }
++#ifdef ENABLE_NEPTUNE
++   /* Direct Neptune contexts live in the renderer's own table. The caller
++    * serializes this entry with submit/destroy; the renderer independently
++    * proves no rings, background actors or resources before archive IO.
++    */
++   return npt_renderer_creation_control(ctx_id, import, tag,
++                                         NPT_CREATION_CONTRACT_TAG, fd, true);
++#else
++   (void)ctx_id;
++   (void)tag;
++   return ENOTSUP;
++#endif
++}
+ 
+ /* new API - just wrap internal API for now */
+ 
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -37,6 +37,20 @@
+ struct iovec;
+ 
+ #define VIRGL_EXPORT  __attribute__((visibility("default")))
++
++/* Experimental Hv private ABI; discover both symbols with dlsym.
++ * Restricted creation archive only: never a full GPU snapshot.
++ * control returns 0 or a positive errno; import must be exactly 0 or 1.
++ * fd is borrowed (SCM_RIGHTS duplicates it for proxy workers), seekable, and
++ * shares its file offset with the worker. Caller serializes against all
++ * context operations, including submit/destroy. The renderer still rejects
++ * rings, background actors, resources and an attached proxy fence socket.
++ * contract_tag returns zero when the build has no usable archive contract.
++ */
++VIRGL_EXPORT int virgl_renderer_neptune_creation_control(uint32_t ctx_id,
++                                                         int import,
++                                                         uint64_t tag, int fd);
++VIRGL_EXPORT uint64_t virgl_renderer_neptune_creation_contract_tag(void);
+ 
+ typedef void *virgl_renderer_gl_context;
+ 
+diff --git a/tests/npt_proxy_control_test.c b/tests/npt_proxy_control_test.c
+new file mode 100644
+--- /dev/null
++++ b/tests/npt_proxy_control_test.c
+@@ -0,0 +1,95 @@
++/* SPDX-License-Identifier: MIT
++ * Exercise production proxy context control and socket transport against a real
++ * SOCK_SEQPACKET mock worker. No renderer/backend/GPU initialization required.
++ */
++#include <assert.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include "proxy/proxy_context.h"
++#include "server/render_protocol.h"
++#include "virtgpu_drm.h"
++
++void proxy_log(const char *fmt, ...) { (void)fmt; }
++
++struct worker {
++   int socket, source_fd, import, error, reply_size;
++};
++
++static void *mock_worker(void *arg)
++{
++   struct worker *w = arg;
++   unsigned char bytes[sizeof(struct render_context_op_creation_request) + 1];
++   union { struct cmsghdr align; char data[CMSG_SPACE(2 * sizeof(int))]; } control;
++   memset(&control, 0, sizeof(control));
++   struct iovec iov = { bytes, sizeof(bytes) };
++   struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
++      .msg_control = control.data, .msg_controllen = sizeof(control.data) };
++   assert(recvmsg(w->socket, &msg, 0) == sizeof(struct render_context_op_creation_request));
++   assert(!(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
++   struct render_context_op_creation_request expected;
++   memset(&expected, 0, sizeof(expected));
++   expected.header.op = w->import ? RENDER_CONTEXT_OP_IMPORT_CREATIONS :
++                                    RENDER_CONTEXT_OP_EXPORT_CREATIONS;
++   expected.protocol_tag = UINT64_C(0x123456789abcdef0);
++   assert(!memcmp(bytes, &expected, sizeof(expected))); /* includes padding */
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   assert(cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS);
++   assert(cmsg->cmsg_len == CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&msg, cmsg));
++   int fd;
++   memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
++   struct stat a, b;
++   assert(!fstat(fd, &a) && !fstat(w->source_fd, &b));
++   assert(a.st_dev == b.st_dev && a.st_ino == b.st_ino);
++   assert(write(fd, "worker", 6) == 6); /* proves identity and shared offset */
++   close(fd);
++   struct render_context_op_creation_reply reply = { .error = w->error };
++   assert(send(w->socket, &reply, w->reply_size, 0) == w->reply_size);
++   return NULL;
++}
++
++int main(void)
++{
++   signal(SIGPIPE, SIG_IGN);
++   int sockets[2];
++   assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets));
++   struct proxy_context ctx = { .capset_id = VIRTGPU_DRM_CAPSET_NEPTUNE,
++                                .fence_socket_fd = -1 };
++   proxy_socket_init(&ctx.socket, sockets[0]);
++   FILE *archive = tmpfile();
++   assert(archive);
++   int fd = fileno(archive);
++   const int errors[] = { 0, EBUSY, ENOTSUP, EPROTO, EINVAL, EIO, -EINVAL };
++   for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]) + 1; i++) {
++      assert(lseek(fd, 0, SEEK_SET) == 0);
++      struct worker w = { sockets[1], fd, i % 2,
++         i < sizeof(errors) / sizeof(errors[0]) ? errors[i] : 0,
++         i < sizeof(errors) / sizeof(errors[0]) ? (int)sizeof(int32_t) : 1 };
++      pthread_t thread;
++      assert(!pthread_create(&thread, NULL, mock_worker, &w));
++      int ret = proxy_context_neptune_creation_control(&ctx.base, w.import,
++                                            UINT64_C(0x123456789abcdef0), fd);
++      assert(ret == (w.reply_size == 1 ? EIO : w.error < 0 ? EPROTO : w.error));
++      assert(!pthread_join(thread, NULL));
++      assert(lseek(fd, 0, SEEK_CUR) == 6 && fcntl(fd, F_GETFD) >= 0);
++   }
++   ctx.fence_socket_fd = 99;
++   assert(proxy_context_neptune_creation_control(&ctx.base, false, 1, fd) == EBUSY);
++   ctx.fence_socket_fd = -1;
++   ctx.capset_id = VIRTGPU_DRM_CAPSET_VENUS;
++   assert(proxy_context_neptune_creation_control(&ctx.base, false, 1, fd) == ENOTSUP);
++   ctx.capset_id = VIRTGPU_DRM_CAPSET_NEPTUNE;
++   assert(proxy_context_neptune_creation_control(&ctx.base, false, 1, -1) == EBADF);
++   char byte;
++   assert(recv(sockets[1], &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
++   close(sockets[1]);
++   assert(proxy_context_neptune_creation_control(&ctx.base, false, 1, fd) == EIO);
++   proxy_socket_fini(&ctx.socket);
++   fclose(archive);
++   puts("proxy control: exact request bytes/SCM_RIGHTS/shared fd/errno/rejections/disconnect passed");
++   return 0;
++}
+diff --git a/tests/run_npt_proxy_control_test.sh b/tests/run_npt_proxy_control_test.sh
+new file mode 100644
+--- /dev/null
++++ b/tests/run_npt_proxy_control_test.sh
+@@ -0,0 +1,14 @@
++#!/bin/sh
++# Real proxy context + socket transport, mock worker, no GPU/backend required.
++set -eu
++root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT HUP INT TERM
++printf '%s\n' '#define HAVE_TIMESPEC_GET 1' '#define HAVE_ENDIAN_H 1' '#define HAVE_PTHREAD 1' '#define ENABLE_RENDER_SERVER 1' '#define HAVE_FUNC_ATTRIBUTE_UNUSED 1' '#define HAVE_STRUCT_TIMESPEC 1' > "$out/config.h"
++printf '%s\n' '#define VIRGL_VERSION_MAJOR 1' > "$out/virgl-version.h"
++${CC:-cc} ${CFLAGS:-} -std=gnu11 -D_GNU_SOURCE -ffunction-sections -fdata-sections \
++   -Wall -Wextra -include "$out/config.h" -I"$out" -I"$root" -I"$root/src" -I"$root/src/mesa" \
++   -I"$root/src/mesa/compat" -I"$root/src/drm/drm-uapi" \
++   "$root/tests/npt_proxy_control_test.c" "$root/src/proxy/proxy_context.c" \
++   "$root/src/proxy/proxy_socket.c" -Wl,--gc-sections -pthread -o "$out/test"
++"$out/test"

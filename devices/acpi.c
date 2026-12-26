@@ -710,8 +710,20 @@ static size_t build_iort(Buf *tabs) {
     return start;
 }
 
-static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
+static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size, const HvPlatformInfo *platform) {
     Buf t = {0};
+    const char *manufacturer = platform ? platform->manufacturer : "Generic";
+    const char *product = platform ? platform->product : "Generic ARM64 Device";
+    const char *board = platform ? platform->board : "Generic ARM64 Board";
+    const char *soc = platform ? platform->soc : "ARM64 Processor";
+    const char *processor = platform ? platform->processor : NULL;
+    const char *soc_manufacturer = platform ? platform->soc_manufacturer : "ARM";
+    if (!manufacturer || !*manufacturer) manufacturer = "Android";
+    if (!product || !*product) product = "Generic ARM64 Device";
+    if (!board || !*board) board = "Generic ARM64 Board";
+    if (!soc || !*soc) soc = "ARM64 Processor";
+    if (!processor || !*processor) processor = soc;
+    if (!soc_manufacturer || !*soc_manufacturer) soc_manufacturer = "ARM";
 
     /* Type 1: System Information (len 27) */
     {
@@ -730,11 +742,30 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
         b_u8(&t, 6); /* Wake-up Type: Power Switch */
         b_u8(&t, 0); /* SKU */
         b_u8(&t, 5); /* Family */
-        b_put(&t, "Apple / WindowsiOS\0", 19);
-        b_put(&t, "iPhone Duo ARM64 PC\0", 20);
+        b_put(&t, manufacturer, strlen(manufacturer) + 1);
+        b_put(&t, product, strlen(product) + 1);
         b_put(&t, "1.0\0", 4);
-        b_put(&t, "DUO-WIN11-ARM64\0", 16);
+        b_put(&t, "DUO-WIN11-ARM64", sizeof "DUO-WIN11-ARM64");
         b_put(&t, "WindowsiOS\0", 11);
+        b_u8(&t, 0);
+    }
+
+    if (platform) {
+        b_u8(&t, 2);
+        b_u8(&t, 15);
+        b_u16(&t, 0x0200U);
+        b_u8(&t, 1);
+        b_u8(&t, 2);
+        b_u8(&t, 0);
+        b_u8(&t, 0);
+        b_u8(&t, 0);
+        b_u8(&t, 1);
+        b_u8(&t, 0);
+        b_u16(&t, 0x0300U);
+        b_u8(&t, 10);
+        b_u8(&t, 0);
+        b_put(&t, manufacturer, strlen(manufacturer) + 1);
+        b_put(&t, board, strlen(board) + 1);
         b_u8(&t, 0);
     }
 
@@ -757,8 +788,8 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
         b_u8(&t, 0);
         b_u8(&t, 0);
         b_u8(&t, 0);
-        b_put(&t, "Apple\0", 6);
-        b_put(&t, "iPhone19,4\0", 11);
+        b_put(&t, manufacturer, strlen(manufacturer) + 1);
+        b_put(&t, product, strlen(product) + 1);
         b_u8(&t, 0);
     }
 
@@ -790,9 +821,9 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
         b_u8(&t, (uint8_t)ncpus);
         b_u16(&t, 0x0004U);
         b_u16(&t, 0x0101U);
-        b_put(&t, "SOC0\0", 5);
-        b_put(&t, "Apple / ARM\0", 12);
-        b_put(&t, "Apple A20 Pro (WindowsiOS JIT)\0", 31);
+        b_put(&t, "CPU0\0", 5);
+        b_put(&t, soc_manufacturer, strlen(soc_manufacturer) + 1);
+        b_put(&t, processor, strlen(processor) + 1);
         b_u8(&t, 0);
     }
 
@@ -813,7 +844,7 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
 
     /* Type 17: Memory Device (len 40) */
     {
-        uint16_t mb = (uint16_t)(ram_size >> 20);
+        uint64_t mb = ram_size >> 20;
         b_u8(&t, 17);
         b_u8(&t, 40);
         b_u16(&t, 0x1100U);
@@ -821,7 +852,7 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
         b_u16(&t, 0xfffeU);
         b_u16(&t, 64U);
         b_u16(&t, 64U);
-        b_u16(&t, mb);
+        b_u16(&t, mb < 0x7fff ? (uint16_t)mb : 0x7fff);
         b_u8(&t, 0x09);
         b_u8(&t, 0);
         b_u8(&t, 1);
@@ -834,13 +865,13 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
         b_u8(&t, 0);
         b_u8(&t, 0);
         b_u8(&t, 0);
-        b_u32(&t, 0);
+        b_u32(&t, mb < 0x7fff ? 0 : (uint32_t)mb);
         b_u16(&t, 6400U);
         b_u16(&t, 1100U);
         b_u16(&t, 1100U);
         b_u16(&t, 1100U);
         b_put(&t, "LPDDR5X\0", 8);
-        b_put(&t, "Apple\0", 6);
+        b_put(&t, "Unknown\0", 8);
         b_u8(&t, 0);
     }
 
@@ -890,7 +921,8 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
     free(t.buf);
 }
 
-void hv_acpi_build_and_register(HvFwCfg *fw, int ncpus, uint64_t ram_size, int spi_msi_base, int spi_msi_count) {
+void hv_acpi_build_and_register(HvFwCfg *fw, int ncpus, uint64_t ram_size, int spi_msi_base, int spi_msi_count,
+                               const HvPlatformInfo *platform) {
     Buf tabs = {0};
     Loader ldr = {0};
 
@@ -973,7 +1005,7 @@ void hv_acpi_build_and_register(HvFwCfg *fw, int ncpus, uint64_t ram_size, int s
     hv_fw_cfg_add_file(fw, "etc/boot-fail-wait", &boot_fail_wait, 4);
     hv_fw_cfg_add_file(fw, "etc/table-loader", ldr.buf.buf, ldr.buf.len);
 
-    build_smbios(fw, ncpus, ram_size);
+    build_smbios(fw, ncpus, ram_size, platform);
 
     free(tabs.buf);
     free(ldr.buf.buf);

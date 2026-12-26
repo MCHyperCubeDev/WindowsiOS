@@ -1,0 +1,12 @@
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -517,5 +517,7 @@
+-   if (!res->pipe_resource)
++   if (!res->pipe_resource) {
++      info->virgl_format = res->export_format;
+       return 0;
++   }
+ 
+    vrend_renderer_resource_get_info(res->pipe_resource,
+                                     (struct vrend_renderer_resource_info *)info);

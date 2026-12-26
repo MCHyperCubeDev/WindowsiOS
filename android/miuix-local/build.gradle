@@ -1,0 +1,74 @@
+plugins {
+    id 'com.android.library'
+    id 'org.jetbrains.kotlin.multiplatform'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+layout.buildDirectory = file('../../build/android/miuix-local')
+
+def miuixSource = file(providers.gradleProperty('miuixSource').getOrElse(
+    "${System.getProperty('user.home')}/.codex/worktrees/6a32/Creep/IdeaProjects/miuix-main"))
+def modules = ['miuix-core', 'miuix-shapes', 'miuix-ui']
+modules.each { module ->
+    if (!new File(miuixSource, "$module/src/commonMain/kotlin").isDirectory()) {
+        throw new GradleException("Missing local miuix sources: $miuixSource/$module. Set -PmiuixSource to the supplied miuix checkout.")
+    }
+}
+
+def localSources = layout.buildDirectory.dir('generated/miuix-sources')
+def prepareSources = tasks.register('prepareMiuixSources', Sync) {
+    modules.each { module ->
+        from(new File(miuixSource, "$module/src/commonMain/kotlin")) { into 'commonMain' }
+        from(new File(miuixSource, "$module/src/androidMain/kotlin")) { into 'androidMain' }
+    }
+    into(localSources)
+}
+
+kotlin {
+    androidTarget {
+        compilerOptions {
+            jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8
+        }
+    }
+    sourceSets {
+        commonMain {
+            kotlin.srcDir(localSources.map { it.dir('commonMain') })
+            dependencies {
+                api 'org.jetbrains.compose.foundation:foundation:1.10.3'
+                implementation 'org.jetbrains.androidx.navigationevent:navigationevent-compose:1.0.1'
+                implementation 'org.jetbrains.compose.material3:material3-window-size-class:1.9.0'
+                implementation 'com.materialkolor:material-color-utilities:4.1.1'
+            }
+        }
+        androidMain {
+            kotlin.srcDir(localSources.map { it.dir('androidMain') })
+        }
+    }
+}
+
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    dependsOn(prepareSources)
+}
+
+android {
+    namespace 'org.windowsios.miuix.local'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    defaultConfig {
+        minSdk 28
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+def uiNotices = tasks.register('prepareMiuixNotices', Copy) {
+    from(new File(miuixSource, 'LICENSE'))
+    into(layout.buildDirectory.dir('generated/assets/ui'))
+    rename { 'miuix-LICENSE.txt' }
+}
+android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/assets'))
+tasks.named('preBuild').configure {
+    dependsOn(uiNotices)
+}

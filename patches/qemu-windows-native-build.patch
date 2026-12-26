@@ -1,0 +1,95 @@
+diff --git a/configure b/configure
+index 000309c..fc7ae8d 100755
+--- a/configure
++++ b/configure
+@@ -988,7 +988,11 @@ $mkvenv ensuregroup --dir "${source_path}/python/wheels" \
+ # We ignore PATH completely here: we want to use the venv's Meson
+ # *exclusively*.
+ 
+-meson="$(cd pyvenv/bin; pwd)/meson"
++if test -d pyvenv/Scripts; then
++    meson="$(pwd)/pyvenv/Scripts/meson.exe"
++else
++    meson="$(cd pyvenv/bin; pwd)/meson"
++fi
+ 
+ # Conditionally ensure Sphinx is installed.
+ 
+@@ -1862,7 +1866,11 @@ if test "$skip_meson" = no; then
+   echo "# the command line" >> $cross
+   if test -e "$source_path/.git" && \
+       { test "$host_os" = linux || test "$host_os" = "windows"; }; then
+-      echo 'werror = true' >> $cross
++      if test "$host_os" = windows; then
++          echo 'werror = false' >> $cross
++      else
++          echo 'werror = true' >> $cross
++      fi
+   fi
+   echo "[project options]" >> $cross
+   if test "$SMBD" != ''; then
+diff --git a/scripts/tracetool/__init__.py b/scripts/tracetool/__init__.py
+index bc03238..745fc0b 100644
+--- a/scripts/tracetool/__init__.py
++++ b/scripts/tracetool/__init__.py
+@@ -36,7 +36,7 @@ def error(*lines):
+ 
+ def out_open(filename):
+     global out_filename, out_fobj
+-    out_filename = filename
++    out_filename = filename.replace('\\', '/')
+     out_fobj = open(filename, 'wt')
+ 
+ def out(*lines, **kwargs):
+diff --git a/scripts/tracetool/backend/ftrace.py b/scripts/tracetool/backend/ftrace.py
+index baed2ae..fefb3d0 100644
+--- a/scripts/tracetool/backend/ftrace.py
++++ b/scripts/tracetool/backend/ftrace.py
+@@ -47,7 +47,7 @@ def generate_h(event, group):
+         args=event.args,
+         event_id="TRACE_" + event.name.upper(),
+         event_lineno=event.lineno,
+-        event_filename=os.path.relpath(event.filename),
++        event_filename=os.path.relpath(event.filename).replace('\\', '/'),
+         fmt=event.fmt.rstrip("\n"),
+         argnames=argnames)
+ 
+diff --git a/scripts/tracetool/backend/log.py b/scripts/tracetool/backend/log.py
+index de27b7e..2da5d15 100644
+--- a/scripts/tracetool/backend/log.py
++++ b/scripts/tracetool/backend/log.py
+@@ -55,7 +55,7 @@ def generate_h(event, group):
+         '    }',
+         cond=cond,
+         event_lineno=event.lineno,
+-        event_filename=os.path.relpath(event.filename),
++        event_filename=os.path.relpath(event.filename).replace('\\', '/'),
+         name=event.name,
+         fmt=event.fmt.rstrip("\n"),
+         argnames=argnames)
+diff --git a/scripts/tracetool/backend/syslog.py b/scripts/tracetool/backend/syslog.py
+index 012970f..99fbcc0 100644
+--- a/scripts/tracetool/backend/syslog.py
++++ b/scripts/tracetool/backend/syslog.py
+@@ -43,7 +43,7 @@ def generate_h(event, group):
+         '    }',
+         cond=cond,
+         event_lineno=event.lineno,
+-        event_filename=os.path.relpath(event.filename),
++        event_filename=os.path.relpath(event.filename).replace('\\', '/'),
+         name=event.name,
+         fmt=event.fmt.rstrip("\n"),
+         argnames=argnames)
+diff --git a/trace/meson.build b/trace/meson.build
+index 3df4549..f257ce2 100644
+--- a/trace/meson.build
++++ b/trace/meson.build
+@@ -4,7 +4,7 @@ trace_events_files = []
+ foreach item : [ '.' ] + trace_events_subdirs + qapi_trace_events
+   if item in qapi_trace_events
+     trace_events_file = item
+-    group_name = item.full_path().split('/')[-1].underscorify()
++    group_name = item.full_path().replace('\\', '/').split('/')[-1].underscorify()
+   else
+     trace_events_file = meson.project_source_root() / item / 'trace-events'
+     group_name = item == '.' ? 'root' : item.underscorify()

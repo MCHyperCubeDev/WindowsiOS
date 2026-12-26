@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "WindowsiOS.Desktop (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "WindowsiOS.Desktop (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}

@@ -5,8 +5,16 @@
 #include <string.h>
 
 #include "machine.h"
+#include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
+#if defined(_WIN32)
+#include <malloc.h>
+#define HV_TEST_ALIGNMENT 4096
+#define aligned_alloc(alignment, size) _aligned_malloc((size), (alignment))
+#else
+#define HV_TEST_ALIGNMENT 16384
+#endif
 
 #define PT_PA 0x80000000ull
 #define PT_SIZE (1u << 20)
@@ -15,8 +23,113 @@ static uint8_t *pt;
 static uint64_t pt_next;
 static int failures, checks;
 
+static void mapped_atomic_tests(HvMachine *machine, HvCpu *cpu) {
+    static _Alignas(HV_TEST_ALIGNMENT) uint64_t window[2048];
+    const uint64_t address = 0xfe00000000ull;
+    if (hv_machine_map_window(machine, address, window, sizeof window)) {
+        puts("  FAIL GPU mapped-window fixture");
+        failures++;
+        return;
+    }
+    for (int warm = 0; warm < 2; warm++) {
+        for (unsigned operation = 0; operation < 4; operation++) {
+            hv_cpu_reset(cpu, machine);
+            cpu->x[1] = address;
+            window[0] = 20;
+            window[1] = 30;
+            uint64_t physical;
+            int ok = !warm || !hv_mmu_access(cpu, address, HV_ACC_READ, 1, &physical);
+            if (operation == 0) {
+                cpu->x[2] = 7;
+                ok &= !hv_mem_emulate(cpu, 0xb8e20023, 0x10000);
+                ok &= cpu->x[3] == 20 && window[0] == 27;
+            } else if (operation == 1) {
+                cpu->x[2] = 20;
+                cpu->x[3] = 99;
+                ok &= !hv_mem_emulate(cpu, 0xc8e2fc23, 0x10000);
+                ok &= cpu->x[2] == 20 && window[0] == 99;
+            } else if (operation == 2) {
+                cpu->x[2] = 20;
+                cpu->x[3] = 30;
+                cpu->x[4] = 40;
+                cpu->x[5] = 50;
+                ok &= !hv_mem_emulate(cpu, 0x4862fc24, 0x10000);
+                ok &= cpu->x[2] == 20 && cpu->x[3] == 30 && window[0] == 40 && window[1] == 50;
+            } else {
+                ok &= !hv_mem_emulate(cpu, 0xc85ffc22, 0x10000);
+                if (!warm) hv_tlb_flush(cpu);
+                cpu->x[2] = 66;
+                ok &= !hv_mem_emulate(cpu, 0xc803fc22, 0x10004);
+                ok &= !cpu->x[3] && window[0] == 66;
+            }
+            checks++;
+            if (!ok) {
+                printf("  FAIL GPU mapped-window atomic operation %u, warm=%d\n", operation, warm);
+                failures++;
+            }
+        }
+    }
+    hv_machine_unmap_window(machine, address);
+    puts("GPU mapped-window atomic checks complete");
+}
+
+static void mapped_window_capacity_tests(HvMachine *machine, HvCpu *cpu) {
+    enum { COUNT = 193, BYTES = 4096 };
+    static _Alignas(HV_TEST_ALIGNMENT) uint8_t windows[COUNT][BYTES];
+    const uint64_t base = 0xfc00000000ull;
+    hv_cpu_reset(cpu, machine);
+    for (unsigned index = 0; index < COUNT; index++) {
+        uint64_t address = base + (uint64_t)index * BYTES * 2;
+        checks++;
+        if (hv_machine_map_window(machine, address, windows[index], BYTES)) failures++;
+    }
+    for (unsigned index = 0; index < COUNT; index++) {
+        uint64_t address = base + (uint64_t)index * BYTES * 2;
+        checks++;
+        if (hv_tlb_refill(cpu, address, 1u | 2u | (7u << 3))) failures++;
+        HvTlbEntry *entry = hv_tlb_ent(cpu, (address >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        checks++;
+        if (entry->write_tag + HV_TLB_ADJ != address ||
+            (uint8_t *)(uintptr_t)(address + entry->addend) != windows[index]) failures++;
+    }
+    for (unsigned index = 0; index < COUNT; index++)
+        hv_machine_unmap_window(machine, base + (uint64_t)index * BYTES * 2);
+    checks++;
+    if (machine->nwindows) failures++;
+    puts("GPU 193-window direct TLB refill checks complete");
+}
+
 static uint64_t *host(uint64_t pa) {
     return (uint64_t *)(pt + (pa - PT_PA));
+}
+
+static void repeated_fill_tests(HvMachine *m, HvCpu *cpu) {
+    for (int layout = 0; layout < 2; layout++) {
+        hv_tlb_tmajor = layout;
+        hv_cpu_reset(cpu, m);
+        for (unsigned i = 0; i < HV_USER_FILLS + 100; i++) {
+            uint64_t pa;
+            if (hv_mmu_access(cpu, PT_PA, HV_ACC_READ, 1, &pa) || pa != PT_PA) failures++;
+        }
+        checks++;
+        if (cpu->nuser_fills != 1) {
+            puts("  FAIL repeated walks overflowed the TLB fill list");
+            failures++;
+        }
+        uint64_t pa;
+        (void)hv_mmu_access(cpu, PT_PA, HV_ACC_WRITE, 1, &pa);
+        checks++;
+        if (cpu->nuser_fills != 1) failures++;
+        hv_tlb_flush_user(cpu);
+        checks++;
+        if (hv_tlb_ent(cpu, (PT_PA >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1)->read_tag != HV_TLB_INVALID)
+            failures++;
+        (void)hv_mmu_access(cpu, PT_PA, HV_ACC_READ, 1, &pa);
+        checks++;
+        if (cpu->nuser_fills != 1) failures++;
+    }
+    hv_tlb_tmajor = 1;
+    puts("Repeated TLB fill de-duplication and flush/refill checks complete");
 }
 
 static uint64_t alloc_table(void) {
@@ -369,6 +482,85 @@ int main(void) {
         }
     }
 
+    for (unsigned use_a1 = 0; use_a1 < 2; use_a1++) {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = (1ull << 36) | (use_a1 ? 1ull << 22 : 0);
+        cpu.ttbr0_el1 = 0x40010000ull | (use_a1 ? 0 : 7ull << 48);
+        cpu.ttbr1_el1 = 0x40020000ull | (use_a1 ? 7ull << 48 : 0);
+        hv_ijc_switch(&cpu);
+        uint64_t user_va = 0x100004000ull;
+        uint32_t slot = (user_va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        HvTlbEntry *entry = hv_tlb_ent(&cpu, slot, 0);
+        entry->read_tag = user_va - HV_TLB_ADJ;
+        cpu.user_fills[0] = (uint16_t)hv_tlb_code(slot, 0);
+        cpu.nuser_fills = 1;
+        uint64_t user_salt = cpu.ijc_salt[0];
+        hv_tlbi_apply(&cpu, 0, 8, 7, 2, 9ull << 48);
+        checks++;
+        if (entry->read_tag != user_va - HV_TLB_ADJ || cpu.ijc_salt[0] != user_salt) {
+            puts("  FAIL ASID invalidation discarded another process's live user mapping");
+            failures++;
+        }
+        hv_tlbi_apply(&cpu, 0, 8, 7, 2, 7ull << 48);
+        checks++;
+        if (entry->read_tag != HV_TLB_INVALID || cpu.ijc_salt[0] == user_salt) {
+            puts("  FAIL current ASID invalidation retained stale user mapping or branch salt");
+            failures++;
+        }
+    }
+
+    const unsigned working_sets[] = {HV_STASH_CAP + 1, HV_USER_FILLS + 1};
+    for (unsigned fixture = 0; fixture < sizeof working_sets / sizeof *working_sets; fixture++) {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 1ull << 36;
+        cpu.ttbr0_el1 = (11ull << 48) | 0x40010000ull;
+        uint64_t user_key = hv_mmu_ukey(&cpu);
+        uint64_t user_base = 0x100000000ull;
+        unsigned entries = working_sets[fixture];
+        for (unsigned index = 0; index < entries; index++) {
+            HvTlbEntry *entry = hv_tlb_ent(&cpu, index, 0);
+            entry->read_tag = user_base + ((uint64_t)index << HV_TLB_PAGE_BITS) - HV_TLB_ADJ;
+            entry->addend = 0x1234000;
+            if (index < HV_USER_FILLS) cpu.user_fills[index] = (uint16_t)hv_tlb_code(index, 0);
+        }
+        cpu.nuser_fills = entries;
+        hv_tlb_switch_user(&cpu, user_key, 0);
+        for (unsigned index = 0; index < entries; index++) {
+            checks++;
+            if (hv_tlb_ent(&cpu, index, 0)->read_tag != HV_TLB_INVALID) {
+                puts("  FAIL oversized process switch retained an outgoing user mapping");
+                failures++;
+                break;
+            }
+        }
+        hv_tlb_switch_user(&cpu, 0, user_key);
+        checks++;
+        if (cpu.nuser_fills != HV_STASH_CAP) {
+            puts("  FAIL oversized working set did not retain a bounded partial TLB stash");
+            failures++;
+        }
+        for (unsigned index = 0; index < HV_STASH_CAP; index++) {
+            checks++;
+            uint64_t expected = user_base + ((uint64_t)index << HV_TLB_PAGE_BITS) - HV_TLB_ADJ;
+            if (hv_tlb_ent(&cpu, index, 0)->read_tag != expected) {
+                puts("  FAIL partial TLB stash restored the wrong user mapping");
+                failures++;
+                break;
+            }
+        }
+        hv_tlb_switch_user(&cpu, user_key, 0);
+        hv_tlb_stash_drop(&cpu, 11);
+        hv_tlb_switch_user(&cpu, 0, user_key);
+        checks++;
+        if (cpu.nuser_fills) {
+            puts("  FAIL invalidated partial TLB stash restored stale entries");
+            failures++;
+        }
+    }
+
+    mapped_atomic_tests(&m, &cpu);
+    repeated_fill_tests(&m, &cpu);
+    mapped_window_capacity_tests(&m, &cpu);
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

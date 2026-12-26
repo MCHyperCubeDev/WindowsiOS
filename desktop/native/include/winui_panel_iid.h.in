@@ -1,0 +1,2 @@
+/* Generated from the exact restored WinUI SDK, never the UWP interop header. */
+#define HV_WINUI_PANEL_IID L"{@WINUI_PANEL_IID@}"

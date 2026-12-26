@@ -5,11 +5,13 @@
 
 /* A raw disk image file, optionally starting `offset` bytes in (QEMU's vmapple
    notes say the first 16 KB of auxiliary.bin is metadata the guest never sees). */
+struct HvDiskOverlay;
 typedef struct HvDisk {
     int fd;
     uint64_t offset;
     uint64_t size;   /* bytes visible to the guest */
     int readonly;
+    struct HvDiskOverlay *overlay;
 } HvDisk;
 
 int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly);

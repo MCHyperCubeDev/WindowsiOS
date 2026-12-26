@@ -1,0 +1,53 @@
+--- a/src/virtio/vdrm/vdrm_wddm.c
++++ b/src/virtio/vdrm/vdrm_wddm.c
+@@ -478,10 +478,10 @@
+    memset(d, 0, sizeof(*d));
+ }
+ 
+-/* 适配器私有自检：tag/supports_3d/has_shmem，要求 DRM capset（对照 win3d
+- * UMD adapter.c:130-152 的校验）。 */
++/* Select the protocol requested by this connection, not another ICD's capset. */
+ static bool
+ query_adapter_info(struct vdrm_wddm_dispatch *d, D3DKMT_HANDLE h_adapter,
++                   VIRTIO_WDDM_CapsetMask required_capset,
+                    VIRTIO_WDDM_AdapterInfo *out)
+ {
+    D3DKMT_QUERYADAPTERINFO query = {0};
+@@ -499,7 +499,7 @@
+ 
+    return out->tag == VIRTIO_WDDM_ADAPTER_INFO_TAG &&
+           out->supports_3d && out->has_shmem &&
+-          (out->capset_mask & VIRTIO_WDDM_CAPSET_MASK_DRM);
++          (out->capset_mask & required_capset);
+ }
+ 
+ /* 读 capset：输出就地写在 Capset 头(16B)之后；version 被 KMD 忽略；字节数 =
+@@ -1736,6 +1736,9 @@
+    struct vdrm_wddm *w = NULL;
+    VIRTIO_WDDM_AdapterInfo adapter_info;
+    VIRTIO_WDDM_CapsetId capset_id;
++   const VIRTIO_WDDM_CapsetMask required_capset =
++      context_type == VIRTIO_WDDM_CAPSET_ID_VENUS ?
++         VIRTIO_WDDM_CAPSET_MASK_VENUS : VIRTIO_WDDM_CAPSET_MASK_DRM;
+    NTSTATUS status;
+    bool ok = false;
+    const char *stage = "dispatch";
+@@ -1777,7 +1780,7 @@
+          for (i = 0; i < enum2.NumAdapters; i++) {
+             if (!w->luid.HighPart && !w->luid.LowPart && entries[i].hAdapter &&
+                 query_adapter_info(&w->dispatch, entries[i].hAdapter,
+-                                   &adapter_info)) {
++                                   required_capset, &adapter_info)) {
+                w->luid = entries[i].AdapterLuid;
+             }
+             if (entries[i].hAdapter) {
+@@ -1804,7 +1807,8 @@
+          goto out;
+       w->h_adapter = open.hAdapter;
+    }
+-   if (!query_adapter_info(&w->dispatch, w->h_adapter, &adapter_info))
++   if (!query_adapter_info(&w->dispatch, w->h_adapter,
++                           required_capset, &adapter_info))
+       goto out;
+ 
+    /* 3. device（DXGK 每设备每 engine 单 context，与 dx11um 的 hDevice

@@ -586,6 +586,11 @@ struct HvGicIts {
     HvItsIte ite[HV_ITS_MAX_ITES];
 };
 
+void *hv_gicv3_its_state(HvGicIts *its, size_t *size) {
+    *size = sizeof *its - offsetof(HvGicIts, ctlr);
+    return &its->ctlr;
+}
+
 static int rdbase_to_cpu(HvGicIts *its, uint64_t rdbase) {
     int n = ncpus(its->g);
     uint64_t pa = rdbase << 16;

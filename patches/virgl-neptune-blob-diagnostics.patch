@@ -1,0 +1,179 @@
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index eec0f73..ca4f83b 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -1723,17 +1723,31 @@ npt_context_create_resource(struct npt_context *ctx,
+                  "a GPU dmabuf", res_id, blob_size);
+       if (fd < 0)
+          fd = os_create_anonymous_file(blob_size, "npt-shmem");
+-      if (fd < 0)
++      if (fd < 0) {
++         fprintf(stderr,
++                 "npt: create_resource: res=%u ctx=%u anonymous-file failed "
++                 "(blob=%" PRIu64 ", size=%" PRIu64 ", errno=%d)\n",
++                 res_id, ctx->ctx_id, blob_id, blob_size, errno);
+          return false;
++      }
+ 
+       void *data = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+       if (data == MAP_FAILED) {
++         int error = errno;
++         fprintf(stderr,
++                 "npt: create_resource: res=%u ctx=%u mmap failed "
++                 "(size=%" PRIu64 ", fd=%d, errno=%d)\n",
++                 res_id, ctx->ctx_id, blob_size, fd, error);
+          close(fd);
++         errno = error;
+          return false;
+       }
+ 
+       struct npt_resource *res = calloc(1, sizeof(*res));
+       if (!res) {
++         fprintf(stderr,
++                 "npt: create_resource: res=%u ctx=%u calloc failed "
++                 "(size=%zu)\n", res_id, ctx->ctx_id, sizeof(*res));
+          munmap(data, blob_size);
+          close(fd);
+          return false;
+@@ -1766,6 +1780,8 @@ npt_context_create_resource(struct npt_context *ctx,
+       if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
+          mtx_unlock(&ctx->resource_mutex);
+          npt_log("create_resource: duplicate res_id %u", res_id);
++         fprintf(stderr, "npt: create_resource: duplicate res=%u ctx=%u\n",
++                 res_id, ctx->ctx_id);
+          munmap(data, blob_size);
+          if (res->u.fd >= 0)
+             close(res->u.fd);
+@@ -1799,8 +1815,12 @@ npt_context_create_resource(struct npt_context *ctx,
+          _mesa_hash_table_remove(ctx->pending_blob_table, entry);
+       mtx_unlock(&ctx->pending_blob_mutex);
+ 
+-      if (!pb)
++      if (!pb) {
++         fprintf(stderr,
++                 "npt: create_resource: res=%u ctx=%u pending blob %" PRIu64
++                 " missing\n", res_id, ctx->ctx_id, blob_id);
+          return false;
++      }
+ 
+       /* Record the binding in the resource table too, so a same-
+        * context SHARED_OPEN_RES on this res_id resolves without an
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 09c204c..57c62d0 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1202,26 +1202,49 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
+       has_guest_storage = true;
+       break;
+    default:
++      fprintf(stderr, "virgl: create_blob: invalid blob_mem=%u res=%u ctx=%u\n",
++              args->blob_mem, args->res_handle, args->ctx_id);
+       return -EINVAL;
+    }
+ 
+    /* user resource id must be greater than 0 */
+-   if (args->res_handle == 0)
++   if (args->res_handle == 0) {
++      fprintf(stderr, "virgl: create_blob: zero resource id (ctx=%u)\n", args->ctx_id);
+       return -EINVAL;
++   }
+ 
+    /* user resource id must be unique */
+-   if (virgl_resource_lookup(args->res_handle))
++   res = virgl_resource_lookup(args->res_handle);
++   if (res) {
++      fprintf(stderr,
++              "virgl: create_blob: duplicate global resource res=%u ctx=%u "
++              "(existing map_size=%" PRIu64 ")\n",
++              args->res_handle, args->ctx_id, res->map_size);
+       return -EINVAL;
++   }
+ 
+-   if (args->size == 0)
++   if (args->size == 0) {
++      fprintf(stderr, "virgl: create_blob: zero size res=%u ctx=%u\n",
++              args->res_handle, args->ctx_id);
+       return -EINVAL;
++   }
+    if (has_guest_storage) {
+       const size_t iov_size = vrend_get_iovec_size(args->iovecs, args->num_iovs);
+-      if (iov_size < args->size)
++      if (iov_size < args->size) {
++         fprintf(stderr,
++                 "virgl: create_blob: short guest storage res=%u ctx=%u "
++                 "size=%" PRIu64 " iov=%zu\n",
++                 args->res_handle, args->ctx_id, args->size, iov_size);
+          return -EINVAL;
++      }
+    } else {
+-      if (args->num_iovs)
++      if (args->num_iovs) {
++         fprintf(stderr,
++                 "virgl: create_blob: host storage with guest iovs res=%u ctx=%u "
++                 "iovs=%u\n",
++                 args->res_handle, args->ctx_id, args->num_iovs);
+          return -EINVAL;
++      }
+    }
+ 
+    if (!has_host_storage) {
+@@ -1236,18 +1259,30 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
+    }
+ 
+    ctx = virgl_context_lookup(args->ctx_id);
+-   if (!ctx)
++   if (!ctx) {
++      fprintf(stderr, "virgl: create_blob: context %u not found for res=%u\n",
++              args->ctx_id, args->res_handle);
+       return -EINVAL;
++   }
+ 
+    ret = ctx->get_blob(ctx, args->res_handle, args->blob_id, args->size, args->blob_flags, &blob);
+-   if (ret)
++   if (ret) {
++      fprintf(stderr,
++              "virgl: create_blob: get_blob failed res=%u ctx=%u blob=%" PRIu64
++              " size=%" PRIu64 " flags=0x%x result=%d\n",
++              args->res_handle, args->ctx_id, args->blob_id, args->size,
++              args->blob_flags, ret);
+       return ret;
++   }
+ 
+    if (blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE) {
+       assert(!(args->blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
+       res = virgl_resource_create_from_opaque_handle(ctx, args->res_handle, blob.u.opaque_handle);
+-      if (!res)
++      if (!res) {
++         fprintf(stderr, "virgl: create_blob: opaque resource create failed res=%u ctx=%u\n",
++                 args->res_handle, args->ctx_id);
+          return -ENOMEM;
++      }
+    } else if (blob.type != VIRGL_RESOURCE_FD_INVALID) {
+       res = virgl_resource_create_from_fd(args->res_handle,
+                                           blob.type,
+@@ -1256,15 +1291,23 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
+                                           args->num_iovs,
+                                           &blob.vulkan_info,
+                                           blob.export_format);
+-      if (!res)
++      if (!res) {
++         fprintf(stderr,
++                 "virgl: create_blob: fd resource create failed res=%u ctx=%u "
++                 "fd=%d type=%d\n",
++                 args->res_handle, args->ctx_id, blob.u.fd, blob.type);
+          return -ENOMEM;
++      }
+    } else {
+       res = virgl_resource_create_from_pipe(args->res_handle,
+                                             blob.u.pipe_resource,
+                                             args->iovecs,
+                                             args->num_iovs);
+-      if (!res)
++      if (!res) {
++         fprintf(stderr, "virgl: create_blob: pipe resource create failed res=%u ctx=%u\n",
++                 args->res_handle, args->ctx_id);
+          return -ENOMEM;
++      }
+    }
+ 
+    res->map_info = blob.map_info;

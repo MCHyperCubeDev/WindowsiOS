@@ -1,0 +1,237 @@
+diff --git a/dxvk.h b/dxvk.h
+index 2c5a367..06974f7 100644
+--- a/dxvk.h
++++ b/dxvk.h
+@@ -15,3 +15,6 @@ HRESULT DXVK_CreateDXGIFactory(Vulkan_Instance_Info *instance, REFIID riid, void
+ VkSemaphore DXVK_ID3D11Fence_GetVkSemaphore(ID3D11Fence *fence);
+ HRESULT DXVK_IDXGIVkInteropDevice1_GetVulkanHandles(ID3D11Device1 *device, VkInstance *pInstance, VkPhysicalDevice *pPhysDev, VkDevice *pDevice);
+ HRESULT DXVK_IDXGIVkInteropDevice1_CreateTexture2DFromVkImage(ID3D11Device1 *device, const D3D11_TEXTURE2D_DESC1* pDesc, VkImage vkImage, ID3D11Texture2D **ppTexture2D);
++HRESULT DXVK_BlitTexture2D(ID3D11Device1 *device, ID3D11DeviceContext1 *context,
++    ID3D11Resource *destination, UINT destinationSubresource, const D3D11_BOX *destinationBox,
++    ID3D11Resource *source, UINT sourceSubresource, const D3D11_BOX *sourceBox, BOOL linear);
+diff --git a/dxvk.cpp b/dxvk.cpp
+index 72f2852..e7a0050 100644
+--- a/dxvk.cpp
++++ b/dxvk.cpp
+@@ -2,6 +2,7 @@
+ #include <dxgi_interfaces.h>
+ #include <dxgi_factory.h>
+ #include <dxgi_adapter.h>
++#include "tritonBlitShaders.h"
+ 
+ extern "C" {
+ #include "dxvk.h"
+@@ -56,4 +57,162 @@ HRESULT DXVK_IDXGIVkInteropDevice1_CreateTexture2DFromVkImage(ID3D11Device1 *dev
+     return hr;
+ }
+ 
++HRESULT DXVK_BlitTexture2D(ID3D11Device1 *device, ID3D11DeviceContext1 *context,
++    ID3D11Resource *destination, UINT destinationSubresource, const D3D11_BOX *destinationBox,
++    ID3D11Resource *source, UINT sourceSubresource, const D3D11_BOX *sourceBox, BOOL linear) {
++    if (!device || !context || !source || !destination || !sourceBox || !destinationBox)
++        return E_INVALIDARG;
++    dxvk::Com<ID3D11Texture2D> sourceTexture, destinationTexture;
++    HRESULT result = source->QueryInterface(__uuidof(ID3D11Texture2D),
++        reinterpret_cast<void **>(&sourceTexture));
++    if (FAILED(result)) return result;
++    result = destination->QueryInterface(__uuidof(ID3D11Texture2D),
++        reinterpret_cast<void **>(&destinationTexture));
++    if (FAILED(result)) return result;
++    D3D11_TEXTURE2D_DESC sourceDesc, destinationDesc;
++    sourceTexture->GetDesc(&sourceDesc);
++    destinationTexture->GetDesc(&destinationDesc);
++    if (!sourceDesc.MipLevels || !destinationDesc.MipLevels ||
++        sourceSubresource >= sourceDesc.MipLevels * sourceDesc.ArraySize ||
++        destinationSubresource >= destinationDesc.MipLevels * destinationDesc.ArraySize ||
++        destinationDesc.SampleDesc.Count != 1)
++        return E_INVALIDARG;
++    const UINT sourceMip = sourceSubresource % sourceDesc.MipLevels;
++    const UINT destinationMip = destinationSubresource % destinationDesc.MipLevels;
++    const UINT sourceWidth = std::max(1u, sourceDesc.Width >> sourceMip);
++    const UINT sourceHeight = std::max(1u, sourceDesc.Height >> sourceMip);
++    const UINT destinationWidth = std::max(1u, destinationDesc.Width >> destinationMip);
++    const UINT destinationHeight = std::max(1u, destinationDesc.Height >> destinationMip);
++    auto validBox = [](const D3D11_BOX& box, UINT width, UINT height) {
++        return box.left < box.right && box.right <= width &&
++            box.top < box.bottom && box.bottom <= height &&
++            box.front == 0 && box.back == 1;
++    };
++    if (!validBox(*sourceBox, sourceWidth, sourceHeight) ||
++        !validBox(*destinationBox, destinationWidth, destinationHeight))
++        return E_INVALIDARG;
++
++    dxvk::Com<ID3D11Texture2D> sourceCopy, destinationCopy;
++    ID3D11Resource *sampledResource = source;
++    UINT sampledMip = sourceMip;
++    if (!(sourceDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
++        source == destination || sourceDesc.SampleDesc.Count > 1 || sourceDesc.ArraySize > 1) {
++        D3D11_TEXTURE2D_DESC copyDesc = {};
++        copyDesc.Width = sourceWidth;
++        copyDesc.Height = sourceHeight;
++        copyDesc.MipLevels = copyDesc.ArraySize = copyDesc.SampleDesc.Count = 1;
++        copyDesc.Format = sourceDesc.Format;
++        copyDesc.Usage = D3D11_USAGE_DEFAULT;
++        copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        result = device->CreateTexture2D(&copyDesc, nullptr, &sourceCopy);
++        if (FAILED(result)) return result;
++        if (sourceDesc.SampleDesc.Count > 1)
++            context->ResolveSubresource(sourceCopy.ptr(), 0, source, sourceSubresource, copyDesc.Format);
++        else
++            context->CopySubresourceRegion(sourceCopy.ptr(), 0, 0, 0, 0, source, sourceSubresource, nullptr);
++        sampledResource = sourceCopy.ptr();
++        sampledMip = 0;
++    }
++    ID3D11Resource *renderedResource = destination;
++    UINT renderedMip = destinationMip, renderedSlice = destinationSubresource / destinationDesc.MipLevels;
++    bool renderedArray = destinationDesc.ArraySize > 1;
++    if (!(destinationDesc.BindFlags & D3D11_BIND_RENDER_TARGET)) {
++        D3D11_TEXTURE2D_DESC copyDesc = {};
++        copyDesc.Width = destinationWidth;
++        copyDesc.Height = destinationHeight;
++        copyDesc.MipLevels = copyDesc.ArraySize = copyDesc.SampleDesc.Count = 1;
++        copyDesc.Format = destinationDesc.Format;
++        copyDesc.Usage = D3D11_USAGE_DEFAULT;
++        copyDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
++        result = device->CreateTexture2D(&copyDesc, nullptr, &destinationCopy);
++        if (FAILED(result)) return result;
++        renderedResource = destinationCopy.ptr();
++        renderedMip = renderedSlice = 0;
++        renderedArray = false;
++    }
++    D3D11_SHADER_RESOURCE_VIEW_DESC sourceViewDesc = {};
++    sourceViewDesc.Format = sourceDesc.Format;
++    sourceViewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++    sourceViewDesc.Texture2D.MostDetailedMip = sampledMip;
++    sourceViewDesc.Texture2D.MipLevels = 1;
++    D3D11_RENDER_TARGET_VIEW_DESC destinationViewDesc = {};
++    destinationViewDesc.Format = destinationDesc.Format;
++    destinationViewDesc.ViewDimension = renderedArray ? D3D11_RTV_DIMENSION_TEXTURE2DARRAY :
++        D3D11_RTV_DIMENSION_TEXTURE2D;
++    destinationViewDesc.Texture2DArray.MipSlice = renderedMip;
++    destinationViewDesc.Texture2DArray.FirstArraySlice = renderedSlice;
++    destinationViewDesc.Texture2DArray.ArraySize = 1;
++    dxvk::Com<ID3D11ShaderResourceView> sourceView;
++    dxvk::Com<ID3D11RenderTargetView> destinationView;
++    result = device->CreateShaderResourceView(sampledResource, &sourceViewDesc, &sourceView);
++    if (FAILED(result)) return result;
++    result = device->CreateRenderTargetView(renderedResource, &destinationViewDesc, &destinationView);
++    if (FAILED(result)) return result;
++    dxvk::Com<ID3D11VertexShader> vertexShader;
++    dxvk::Com<ID3D11PixelShader> pixelShader;
++    dxvk::Com<ID3D11SamplerState> sampler;
++    dxvk::Com<ID3D11RasterizerState> rasterizer;
++    dxvk::Com<ID3D11Buffer> constants;
++    dxvk::Com<ID3DDeviceContextState> blitState, previousState;
++    result = device->CreateVertexShader(g_tritonBlitVS, sizeof(g_tritonBlitVS), nullptr, &vertexShader);
++    if (FAILED(result)) return result;
++    result = device->CreatePixelShader(g_tritonBlitPS, sizeof(g_tritonBlitPS), nullptr, &pixelShader);
++    if (FAILED(result)) return result;
++    D3D11_SAMPLER_DESC samplerDesc = {};
++    samplerDesc.Filter = linear ? D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_POINT;
++    samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++    samplerDesc.MaxAnisotropy = 1;
++    samplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
++    samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
++    result = device->CreateSamplerState(&samplerDesc, &sampler);
++    if (FAILED(result)) return result;
++    D3D11_RASTERIZER_DESC rasterDesc = {};
++    rasterDesc.FillMode = D3D11_FILL_SOLID;
++    rasterDesc.CullMode = D3D11_CULL_NONE;
++    rasterDesc.DepthClipEnable = TRUE;
++    result = device->CreateRasterizerState(&rasterDesc, &rasterizer);
++    if (FAILED(result)) return result;
++    const FLOAT transform[4] = {
++        FLOAT(sourceBox->right - sourceBox->left) / sourceWidth,
++        FLOAT(sourceBox->bottom - sourceBox->top) / sourceHeight,
++        FLOAT(sourceBox->left) / sourceWidth, FLOAT(sourceBox->top) / sourceHeight
++    };
++    D3D11_BUFFER_DESC bufferDesc = {};
++    bufferDesc.ByteWidth = sizeof(transform);
++    bufferDesc.Usage = D3D11_USAGE_IMMUTABLE;
++    bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++    D3D11_SUBRESOURCE_DATA data = {};
++    data.pSysMem = transform;
++    result = device->CreateBuffer(&bufferDesc, &data, &constants);
++    if (FAILED(result)) return result;
++    const D3D_FEATURE_LEVEL feature = D3D_FEATURE_LEVEL_11_0;
++    result = device->CreateDeviceContextState(0, &feature, 1, D3D11_SDK_VERSION,
++        __uuidof(ID3D11Device1), nullptr, &blitState);
++    if (FAILED(result)) return result;
++    const D3D11_VIEWPORT viewport = {FLOAT(destinationBox->left), FLOAT(destinationBox->top),
++        FLOAT(destinationBox->right - destinationBox->left),
++        FLOAT(destinationBox->bottom - destinationBox->top), 0, 1};
++    context->SwapDeviceContextState(blitState.ptr(), &previousState);
++    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    context->VSSetShader(vertexShader.ptr(), nullptr, 0);
++    context->PSSetShader(pixelShader.ptr(), nullptr, 0);
++    ID3D11ShaderResourceView *sourceBinding = sourceView.ptr();
++    ID3D11SamplerState *samplerBinding = sampler.ptr();
++    ID3D11Buffer *constantBinding = constants.ptr();
++    ID3D11RenderTargetView *destinationBinding = destinationView.ptr();
++    context->PSSetShaderResources(0, 1, &sourceBinding);
++    context->PSSetSamplers(0, 1, &samplerBinding);
++    context->PSSetConstantBuffers(0, 1, &constantBinding);
++    context->RSSetState(rasterizer.ptr());
++    context->RSSetViewports(1, &viewport);
++    context->OMSetRenderTargets(1, &destinationBinding, nullptr);
++    context->Draw(3, 0);
++    context->ClearState();
++    context->SwapDeviceContextState(previousState.ptr(), nullptr);
++    if (destinationCopy)
++        context->CopySubresourceRegion(destination, destinationSubresource,
++            destinationBox->left, destinationBox->top, 0, destinationCopy.ptr(), 0, destinationBox);
++    return device->GetDeviceRemovedReason();
++}
++
+ }
+diff --git a/dxgi.c b/dxgi.c
+index 4a557a1..7f7bf34 100644
+--- a/dxgi.c
++++ b/dxgi.c
+@@ -14,6 +14,7 @@
+ #include "device.h"
+ #include "dxgi.h"
+ #include "resource.h"
++#include "dxvk.h"
+ 
+ /*
+ 
+@@ -282,19 +283,32 @@ HRESULT APIENTRY virtio_wddm_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
+     VIRTIO_WDDM_Resource *dst = (void *) pArgs->hDstResource;
+     VIRTIO_WDDM_Resource *src = (void *) pArgs->hSrcResource;
+ 
+-    ASSERT(pArgs->Rotate == DXGI_DDI_MODE_ROTATION_IDENTITY);
++    if (!device || !src || !dst || !src->base.pResource || !dst->base.pResource)
++        return E_INVALIDARG;
++    if (pArgs->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY)
++        return E_NOTIMPL;
+ 
+-    if (pArgs->Flags.Resolve) {
++    if (pArgs->Flags.Stretch || pArgs->Flags.Convert) {
++        const D3D11_BOX source_box = {
++            pArgs->SrcLeft, pArgs->SrcTop, 0, pArgs->SrcRight, pArgs->SrcBottom, 1
++        };
++        const D3D11_BOX destination_box = {
++            pArgs->DstLeft, pArgs->DstTop, 0, pArgs->DstRight, pArgs->DstBottom, 1
++        };
++        HRESULT hr = DXVK_BlitTexture2D(device->base.pDev1, device->base.pCtx1,
++            dst->base.pResource, pArgs->DstSubresource, &destination_box,
++            src->base.pResource, pArgs->SrcSubresource, &source_box, pArgs->Flags.Stretch);
++        if (FAILED(hr)) {
++            ERROR("%s: GPU stretch/convert failed: 0x%08lx", __FUNCTION__, hr);
++            return hr;
++        }
++    } else if (pArgs->Flags.Resolve) {
+         ID3D11DeviceContext1_ResolveSubresource(
+             device->base.pCtx1,
+             dst->base.pResource, pArgs->DstSubresource,
+             src->base.pResource, pArgs->SrcSubresource,
+             dst->base.Format
+         );
+-    }
+-
+-    if (pArgs->Flags.Stretch || pArgs->Flags.Convert) {
+-        TODO("Stretch/shrink or convert format");
+     } else {
+         D3D11_BOX src_box = {
+             .left = pArgs->SrcLeft,

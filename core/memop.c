@@ -286,6 +286,29 @@ int hv_mem_decode(uint32_t insn, HvMemOp *op) {
 
 /* ---- C-side access ---- */
 
+static void profile_path(HvCpu *cpu, unsigned flags) {
+#ifdef __ANDROID__
+    if (cpu->pc_state && cpu->pc_state->mem_profile.capturing)
+        cpu->pc_state->mem_profile.path_flags |= flags;
+#else
+    (void)cpu; (void)flags;
+#endif
+}
+
+static void profile_ram(HvCpu *cpu, uint64_t pa, int write) {
+#ifdef __ANDROID__
+    if (cpu->pc_state && cpu->pc_state->mem_profile.capturing) {
+        unsigned flags = HV_MEM_PATH_RAM;
+        HvRam *ram = hv_ram_lookup(cpu->m, pa);
+        if (ram && ram->readonly) flags |= HV_MEM_PATH_ROM;
+        if (ram && write && ram->code_pages[(pa - ram->pa) >> HV_TLB_PAGE_BITS]) flags |= HV_MEM_PATH_CODE;
+        profile_path(cpu, flags);
+    }
+#else
+    (void)cpu; (void)pa; (void)write;
+#endif
+}
+
 int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, int el, uint64_t pc) {
     uint8_t *b = buf;
     uint64_t w = cpu->m->watch_va;
@@ -304,6 +327,7 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
             uint64_t tag = write ? __atomic_load_n(&t->write_tag, __ATOMIC_RELAXED)
                                  : __atomic_load_n(&t->read_tag, __ATOMIC_RELAXED);
             if (tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~((1ull << HV_TLB_PAGE_BITS) - 1))) {
+                profile_path(cpu, HV_MEM_PATH_RAM);
                 uint8_t *hp = (uint8_t *)(uintptr_t)(va + (uint64_t)t->addend);
                 if (cpu->m->stats_interval) {
                     uint64_t inpage = va & ((1ull << HV_TLB_PAGE_BITS) - 1);
@@ -343,8 +367,10 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
             cpu->m->stats.slow_why[why]++;
         }
         if (hv_phys_ptr(cpu->m, pa, chunk)) {
+            profile_ram(cpu, pa, write);
             rc = write ? hv_phys_write(cpu->m, pa, b, chunk) : hv_phys_read(cpu->m, pa, b, chunk);
         } else {
+            profile_path(cpu, HV_MEM_PATH_MMIO);
             for (uint32_t off = 0; off < chunk && !rc; off += 8) { /* MMIO: at most 8 bytes at a time */
                 uint32_t piece = chunk - off < 8 ? chunk - off : 8;
                 rc = write ? hv_phys_write(cpu->m, pa + off, b + off, piece) : hv_phys_read(cpu->m, pa + off, b + off, piece);
@@ -410,6 +436,7 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
         HvTlbEntry *t = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, el));
         uint64_t tag = __atomic_load_n(&t->write_tag, __ATOMIC_RELAXED);
         if (tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~((1ull << HV_TLB_PAGE_BITS) - 1))) {
+            profile_path(cpu, HV_MEM_PATH_RAM);
             *host = (void *)(uintptr_t)(va + (uint64_t)t->addend);
             *mmio_pa = 0;
             return 0;
@@ -423,15 +450,24 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
     }
     HvRam *ram = hv_ram_lookup(cpu->m, pa);
     if (ram && ram->readonly) { /* ROM: nothing to write; treat like a device */
+        profile_path(cpu, HV_MEM_PATH_RAM | HV_MEM_PATH_ROM);
         *host = NULL;
         *mmio_pa = pa;
         return 0;
     }
     *host = hv_phys_ptr(cpu->m, pa, bytes);
     if (*host) {
+        profile_path(cpu, HV_MEM_PATH_RAM);
         /* Same rule as other writes: drop translations made from this page. */
-        uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
-        if (ram->code_pages[pg]) hv_invalidate_code(cpu->m, pa);
+        if (ram) {
+            uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
+            if (ram->code_pages[pg]) {
+                profile_path(cpu, HV_MEM_PATH_CODE);
+                hv_invalidate_code(cpu->m, pa);
+            }
+        }
+    } else {
+        profile_path(cpu, HV_MEM_PATH_MMIO);
     }
     *mmio_pa = pa;
     return 0;
@@ -641,6 +677,14 @@ int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         hv_raise_undef(cpu, pc);
         return 1;
     }
+#ifdef __ANDROID__
+    /* Check the original SP before an offset or pre-index changes the address. */
+    if (op.mode != HV_ADDR_LITERAL && op.rn == 31 && (cpu->sp & 15) &&
+        (cpu->sctlr_el1 & (cpu->el ? 1u << 3 : 1u << 4))) {
+        hv_raise_sync(cpu, HV_EC_SP_ALIGN, 0, 0, pc);
+        return 1;
+    }
+#endif
     int el = op.unpriv ? 0 : (int)cpu->el;
     uint64_t base = op.mode == HV_ADDR_LITERAL ? pc : base_reg(cpu, op.rn);
     uint64_t va = base;
@@ -664,6 +708,11 @@ int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         break;
     }
 
+#ifdef __ANDROID__
+    /* A pair/structure aligns each element, not the total transfer width. */
+    if ((cpu->sctlr_el1 & 2) && (va & ((1u << op.size) - 1)))
+        return alignment_fault(cpu, va, op.store, pc);
+#endif
     int rc = 0;
     switch (op.kind) {
     case HV_MEM_EXCL:

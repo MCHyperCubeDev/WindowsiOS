@@ -1,0 +1,20 @@
+diff --git a/ArmPlatformPkg/Library/PL031RealTimeClockLib/PL031RealTimeClockLib.c b/ArmPlatformPkg/Library/PL031RealTimeClockLib/PL031RealTimeClockLib.c
+--- a/ArmPlatformPkg/Library/PL031RealTimeClockLib/PL031RealTimeClockLib.c
++++ b/ArmPlatformPkg/Library/PL031RealTimeClockLib/PL031RealTimeClockLib.c
+@@ -141,6 +141,16 @@ LibGetTime (
+ 
+   EpochSeconds = MmioRead32 (mPL031RtcBase + PL031_RTC_DR_DATA_REGISTER);
+ 
++  if (MmioRead32 (mPL031RtcBase + 0x20) == 0x5749544d) {
++    INT32  HostTimeZone;
++
++    HostTimeZone = (INT32)MmioRead32 (mPL031RtcBase + 0x24);
++    if ((HostTimeZone >= -1440) && (HostTimeZone <= 1440)) {
++      Time->TimeZone = (INT16)HostTimeZone;
++      Time->Daylight = 0;
++    }
++  }
++
+   // Adjust for the correct time zone
+   // The timezone setting also reflects the DST setting of the clock
+   if (Time->TimeZone != EFI_UNSPECIFIED_TIMEZONE) {

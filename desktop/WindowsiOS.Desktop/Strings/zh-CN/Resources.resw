@@ -1,0 +1,232 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <data name="Start.Label" xml:space="preserve">
+    <value>启动</value>
+  </data>
+  <data name="Start.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>启动虚拟机</value>
+  </data>
+  <data name="Stop.Label" xml:space="preserve">
+    <value>停止</value>
+  </data>
+  <data name="Stop.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>停止虚拟机</value>
+  </data>
+  <data name="Escape.Label" xml:space="preserve">
+    <value>发送 Esc</value>
+  </data>
+  <data name="Escape.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>向虚拟机发送 Escape</value>
+  </data>
+  <data name="CopyLog.Label" xml:space="preserve">
+    <value>复制日志</value>
+  </data>
+  <data name="CopyLog.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>复制日志</value>
+  </data>
+  <data name="ExportLog.Label" xml:space="preserve">
+    <value>导出日志</value>
+  </data>
+  <data name="ExportLog.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>导出日志</value>
+  </data>
+  <data name="ClearLog.Label" xml:space="preserve">
+    <value>清空日志</value>
+  </data>
+  <data name="ClearLog.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>清空日志</value>
+  </data>
+  <data name="IsoPath.Header" xml:space="preserve">
+    <value>启动 ISO（只读，可留空进入固件）</value>
+  </data>
+  <data name="IsoPath.PlaceholderText" xml:space="preserve">
+    <value>选择 ARM64 系统 ISO</value>
+  </data>
+  <data name="IsoPath.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>启动 ISO 路径</value>
+  </data>
+  <data name="Browse.Content" xml:space="preserve">
+    <value>浏览…</value>
+  </data>
+  <data name="Browse.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>选择 ISO 文件</value>
+  </data>
+  <data name="FirmwareMenu.Content" xml:space="preserve">
+    <value>进入 UEFI 设置</value>
+  </data>
+  <data name="FirmwareMenu.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>启动时进入 UEFI 设置</value>
+  </data>
+  <data name="DisplayInput.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>虚拟机画面，点击后使用物理键盘和鼠标</value>
+  </data>
+  <data name="DisplayHint.Text" xml:space="preserve">
+    <value>点击启动，等待虚拟机输出画面</value>
+  </data>
+  <data name="LogTitle.Text" xml:space="preserve">
+    <value>实时日志</value>
+  </data>
+  <data name="LogBox.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>虚拟机原生日志</value>
+  </data>
+  <data name="FollowLog.Content" xml:space="preserve">
+    <value>跟随最新日志</value>
+  </data>
+  <data name="FollowLog.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>跟随最新日志</value>
+  </data>
+  <data name="IdleStatus.Text" xml:space="preserve">
+    <value>未启动 · 内存、JIT 缓存和硬盘配置将在启动时应用</value>
+  </data>
+  <data name="BackendStatus.Text" xml:space="preserve">
+    <value>QEMU TCG：ARM64 → x64 · RAMFB / D3D11 显示 · 120 Hz 与 Neptune 3D 尚待验证</value>
+  </data>
+  <data name="IsoNotFound" xml:space="preserve">
+    <value>找不到指定的 ISO 文件。</value>
+  </data>
+  <data name="RuntimeNotFound" xml:space="preserve">
+    <value>缺少 VM 宿主或固件，请重新构建桌面版本。</value>
+  </data>
+  <data name="LaunchFailed" xml:space="preserve">
+    <value>VM 宿主进程启动失败。</value>
+  </data>
+  <data name="StartingStatus" xml:space="preserve">
+    <value>正在启动 QEMU…</value>
+  </data>
+  <data name="WaitingFrame" xml:space="preserve">
+    <value>VM 正在运行，等待固件帧缓冲…</value>
+  </data>
+  <data name="ErrorStatus" xml:space="preserve">
+    <value>错误：{0}</value>
+  </data>
+  <data name="Starting" xml:space="preserve">
+    <value>启动中</value>
+  </data>
+  <data name="Running" xml:space="preserve">
+    <value>运行中</value>
+  </data>
+  <data name="Stopped" xml:space="preserve">
+    <value>已停止</value>
+  </data>
+  <data name="Failed" xml:space="preserve">
+    <value>异常停止</value>
+  </data>
+  <data name="StoppingStatus" xml:space="preserve">
+    <value>正在停止 VM…</value>
+  </data>
+  <data name="RuntimeStatus" xml:space="preserve">
+    <value>{0} · {1:F1} 秒 · {3} × {4} · 接收 {5} 次画面更新 · 呈现 {6} 次</value>
+  </data>
+  <data name="DisplayReady" xml:space="preserve">
+    <value>点击启动，等待虚拟机输出画面</value>
+  </data>
+  <data name="LogFileType" xml:space="preserve">
+    <value>日志文件</value>
+  </data>
+  <data name="Configuration.Header" xml:space="preserve">
+    <value>虚拟机配置</value>
+  </data>
+  <data name="MemorySize.Header" xml:space="preserve">
+    <value>内存（MiB）</value>
+  </data>
+  <data name="MemorySize.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>虚拟机内存 MiB</value>
+  </data>
+  <data name="JitSize.Header" xml:space="preserve">
+    <value>JIT 代码缓存（MiB）</value>
+  </data>
+  <data name="JitSize.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>真实 TCG JIT 代码缓存 MiB</value>
+  </data>
+  <data name="CpuCount.Header" xml:space="preserve"><value>虚拟 CPU 数量</value></data>
+  <data name="CpuCount.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>虚拟 CPU 数量</value></data>
+  <data name="QemuPath.Header" xml:space="preserve"><value>QEMU ARM64 程序（留空自动查找已安装版本）</value></data>
+  <data name="QemuPath.PlaceholderText" xml:space="preserve"><value>C:\Program Files\qemu\qemu-system-aarch64.exe</value></data>
+  <data name="QemuPath.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>QEMU ARM64 程序路径</value></data>
+  <data name="BrowseQemu.Content" xml:space="preserve"><value>选择 QEMU…</value></data>
+  <data name="BrowseQemu.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>选择 QEMU ARM64 程序</value></data>
+  <data name="InvalidCpu" xml:space="preserve"><value>虚拟 CPU 数量需要为 1–32。</value></data>
+  <data name="QemuNotFound" xml:space="preserve"><value>找不到指定的 QEMU 程序。</value></data>
+  <data name="Pause.Label" xml:space="preserve"><value>暂停</value></data>
+  <data name="Pause.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>暂停或继续虚拟机</value></data>
+  <data name="PauseLabel" xml:space="preserve"><value>暂停</value></data>
+  <data name="ResumeLabel" xml:space="preserve"><value>继续</value></data>
+  <data name="Paused" xml:space="preserve"><value>已暂停</value></data>
+  <data name="AudioEnabled.Content" xml:space="preserve"><value>音频输出</value></data>
+  <data name="AudioEnabled.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>启用虚拟机音频输出</value></data>
+  <data name="NetworkEnabled.Content" xml:space="preserve"><value>共享宿主网络</value></data>
+  <data name="NetworkEnabled.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>启用虚拟机 NAT 网络</value></data>
+  <data name="PortForwards.Header" xml:space="preserve"><value>端口映射（每行一条：协议:本机端口:客体端口，可追加 :lan）</value></data>
+  <data name="PortForwards.PlaceholderText" xml:space="preserve"><value>tcp:33890:3389</value></data>
+  <data name="PortForwards.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>虚拟机端口映射规则</value></data>
+  <data name="InvalidPortForwards" xml:space="preserve"><value>端口映射格式为 tcp:本机端口:客体端口 或 udp:本机端口:客体端口，可追加 :lan 开放给局域网。端口为 1–65535，同协议本机端口不可重复，最多 32 条。</value></data>
+  <data name="DiskPath.Header" xml:space="preserve">
+    <value>系统硬盘（IMG / RAW / QCOW2，可留空）</value>
+  </data>
+  <data name="DiskPath.PlaceholderText" xml:space="preserve">
+    <value>选择已有磁盘或新建磁盘</value>
+  </data>
+  <data name="DiskPath.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>系统硬盘镜像路径</value>
+  </data>
+  <data name="BrowseDisk.Content" xml:space="preserve">
+    <value>导入硬盘…</value>
+  </data>
+  <data name="BrowseDisk.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>导入已有 IMG、RAW 或 QCOW2 系统硬盘镜像</value>
+  </data>
+  <data name="CreateDisk.Content" xml:space="preserve">
+    <value>新建硬盘…</value>
+  </data>
+  <data name="CreateDisk.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>新建 RAW 硬盘镜像</value>
+  </data>
+  <data name="DiskReadOnly.Content" xml:space="preserve">
+    <value>硬盘只读</value>
+  </data>
+  <data name="DiskReadOnly.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>以只读模式挂载系统硬盘</value>
+  </data>
+  <data name="InvalidMemory" xml:space="preserve">
+    <value>内存需要为 512–65536 MiB，且是 64 MiB 的倍数。</value>
+  </data>
+  <data name="InvalidJit" xml:space="preserve">
+    <value>JIT 缓存需要为 32–2048 MiB，且是 16 MiB 的倍数。</value>
+  </data>
+  <data name="DiskNotFound" xml:space="preserve">
+    <value>找不到指定的系统硬盘镜像。</value>
+  </data>
+  <data name="DiskIsIso" xml:space="preserve">
+    <value>系统盘和 ISO 不能使用同一个文件。</value>
+  </data>
+  <data name="InvalidDisk" xml:space="preserve">
+    <value>请选择有效的 IMG / RAW 或未加密 QCOW2（v2 / v3）磁盘镜像。当前未接入 VHDX 和加密磁盘。</value>
+  </data>
+  <data name="DiskSize" xml:space="preserve">
+    <value>硬盘容量（GiB）</value>
+  </data>
+  <data name="CreateDiskTitle" xml:space="preserve">
+    <value>新建系统硬盘</value>
+  </data>
+  <data name="ChooseDiskLocation" xml:space="preserve">
+    <value>选择保存位置</value>
+  </data>
+  <data name="Cancel" xml:space="preserve">
+    <value>取消</value>
+  </data>
+  <data name="RawDiskFile" xml:space="preserve">
+    <value>RAW 硬盘镜像</value>
+  </data>
+  <data name="DiskCreated" xml:space="preserve">
+    <value>硬盘已创建：{0}</value>
+  </data>
+  <data name="ExitCode" xml:space="preserve">
+    <value> · 宿主退出码 0x{0}</value>
+  </data>
+</root>

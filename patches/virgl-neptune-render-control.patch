@@ -1,0 +1,476 @@
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -40,6 +40,8 @@
+    RENDER_CONTEXT_OP_SUBMIT_CMD,
+    RENDER_CONTEXT_OP_SUBMIT_FENCE,
+    RENDER_CONTEXT_OP_ATTACH_FENCE_SOCKET,
++   RENDER_CONTEXT_OP_EXPORT_CREATIONS,
++   RENDER_CONTEXT_OP_IMPORT_CREATIONS,
+ 
+    RENDER_CONTEXT_OP_COUNT,
+ };
+@@ -238,6 +240,25 @@
+    struct render_context_op_header header;
+ };
+ 
++/* Internal Neptune creation archive control. One archive fd follows via
++ * SCM_RIGHTS. The tag is negotiated by the embedder; it is not a public ABI.
++ * The worker never trusts a wire quiesced bit: dispatch rejects live state
++ * unless its backend can establish an exclusive quiescence lease. */
++struct render_context_op_creation_request {
++   struct render_context_op_header header;
++   uint64_t protocol_tag;
++};
++
++struct render_context_op_creation_reply {
++   int32_t error; /* zero on success, otherwise errno */
++};
++
++static inline bool
++render_context_creation_request_valid(size_t size, int fd_count)
++{
++   return size == sizeof(struct render_context_op_creation_request) && fd_count == 1;
++}
++
+ union render_context_op_request {
+    struct render_context_op_header header;
+    struct render_context_op_nop_request nop;
+@@ -248,6 +269,8 @@
+    struct render_context_op_submit_cmd_request submit_cmd;
+    struct render_context_op_submit_fence_request submit_fence;
+    struct render_context_op_attach_fence_socket_request attach_fence_socket;
++   struct render_context_op_creation_request export_creations;
++   struct render_context_op_creation_request import_creations;
+ };
+ 
+ #ifdef __APPLE__
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -25,6 +25,29 @@
+    atomic_store(&ctx->shmem_timelines[ring_idx], seqno);
+    if (ctx->fence_eventfd >= 0)
+       write_eventfd(ctx->fence_eventfd, 1);
++}
++
++static bool
++render_context_dispatch_creations(struct render_context *ctx,
++                                  const union render_context_op_request *request,
++                                  const int *fds, int fd_count)
++{
++   if (!render_context_creation_request_valid(sizeof(request->export_creations),
++                                               fd_count))
++      return false;
++
++   const bool import = request->header.op == RENDER_CONTEXT_OP_IMPORT_CREATIONS;
++   const struct render_context_op_creation_reply reply = {
++      .error = render_state_creation_control(ctx->ctx_id, import,
++                                             request->export_creations.protocol_tag,
++                                             fds[0]),
++   };
++   /* The adapter borrows the fd. Dispatch owns and closes it exactly once,
++    * including when sending the reply fails (the generic fail path closes it). */
++   if (!render_socket_send_reply(&ctx->socket, &reply, sizeof(reply)))
++      return false;
++   close(fds[0]);
++   return true;
+ }
+ 
+ static bool
+@@ -285,6 +308,12 @@
+       RENDER_CONTEXT_DISPATCH(SUBMIT_CMD, submit_cmd, 0),
+       RENDER_CONTEXT_DISPATCH(SUBMIT_FENCE, submit_fence, 0),
+       RENDER_CONTEXT_DISPATCH(ATTACH_FENCE_SOCKET, attach_fence_socket, 1),
++      [RENDER_CONTEXT_OP_EXPORT_CREATIONS] = {
++         sizeof(struct render_context_op_creation_request), 1,
++         render_context_dispatch_creations },
++      [RENDER_CONTEXT_OP_IMPORT_CREATIONS] = {
++         sizeof(struct render_context_op_creation_request), 1,
++         render_context_dispatch_creations },
+ #undef RENDER_CONTEXT_DISPATCH
+    };
+ 
+@@ -302,14 +331,18 @@
+ 
+    assert((unsigned int)req_fd_count <= ARRAY_SIZE(req_fds));
+ 
+-   if (req.header.op >= RENDER_CONTEXT_OP_COUNT) {
++   if (req_size < sizeof(req.header) ||
++       (unsigned)req.header.op >= RENDER_CONTEXT_OP_COUNT) {
+       render_log("invalid context op %d", req.header.op);
+       goto fail;
+    }
+ 
+    const struct render_context_dispatch_entry *entry =
+       &render_context_dispatch_table[req.header.op];
+-   if (entry->expect_size != req_size || entry->max_fd_count < req_fd_count) {
++   const bool creations = req.header.op == RENDER_CONTEXT_OP_EXPORT_CREATIONS ||
++                          req.header.op == RENDER_CONTEXT_OP_IMPORT_CREATIONS;
++   if (entry->expect_size != req_size || entry->max_fd_count < req_fd_count ||
++       (creations && !render_context_creation_request_valid(req_size, req_fd_count))) {
+       render_log("invalid request size (%zu) or fd count (%d) for context op %d",
+                  req_size, req_fd_count, req.header.op);
+       goto fail;
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -6,6 +6,7 @@
+ #include "render_state.h"
+ 
+ #include <inttypes.h>
++#include <errno.h>
+ 
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+ #include "c11/threads.h"
+@@ -307,6 +308,37 @@
+    render_state_remove_context(ctx);
+ }
+ 
++/* Embedder may pin a build/backend fingerprint; zero disables archive IO. */
++#ifndef NPT_CREATION_CONTRACT_TAG
++#define NPT_CREATION_CONTRACT_TAG 0
++#endif
++
++int
++render_state_creation_control(uint32_t ctx_id, bool import,
++                              uint64_t protocol_tag, int fd)
++{
++   struct render_context *ctx = render_state_lookup_context(ctx_id);
++   if (!ctx)
++      return ENOENT;
++   SCOPE_LOCK_RENDERER();
++   switch (ctx->backend) {
++#ifdef ENABLE_NEPTUNE
++   case RENDER_BACKEND_NEPTUNE:
++      /* Only the control owner may enter, without an out-of-band dispatcher.
++       * The renderer separately rejects every ring/background actor. */
++      if (ctx->fence_thread_created || ctx->fence_socket_fd >= 0)
++         return EBUSY;
++      return npt_renderer_creation_control(ctx_id, import, protocol_tag,
++                                            NPT_CREATION_CONTRACT_TAG, fd, true);
++#endif
++   default:
++      (void)import;
++      (void)protocol_tag;
++      (void)fd;
++      return ENOTSUP;
++   }
++}
++
+ bool
+ render_state_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size)
+ {
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -22,6 +22,10 @@
+ 
+ void
+ render_state_destroy_context(uint32_t ctx_id);
++
++int
++render_state_creation_control(uint32_t ctx_id, bool import,
++                              uint64_t protocol_tag, int fd);
+ 
+ bool
+ render_state_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size);
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -595,10 +595,9 @@
+ }
+ 
+ static bool
+-npt_context_creation_empty(const struct npt_context *ctx)
+-{
+-   if (ctx->object_table->entries || ctx->identity_table->entries ||
+-       !list_is_empty(&ctx->rings) || !list_is_empty(&ctx->deferred_releases) ||
++npt_context_creation_background_idle(const struct npt_context *ctx)
++{
++   if (!list_is_empty(&ctx->rings) || !list_is_empty(&ctx->deferred_releases) ||
+        !list_is_empty(&ctx->async_create.queue) || ctx->async_create.thread_count ||
+        ctx->object_waiters || ctx->cs_fatal_error || ctx->sync_maps.count ||
+        ctx->destroyed_ring_count || ctx->ring_monitor.started ||
+@@ -625,6 +624,26 @@
+ #endif
+    }
+    return true;
++}
++
++/* Called only by the serialized control dispatcher, with no out-of-band
++ * fence socket attached. No ring/async/sync actor may exist in this subset;
++ * the owner dispatcher cannot start one until archive IO returns. */
++bool
++npt_context_creations_quiescent(struct npt_context *ctx)
++{
++   if (!ctx || !ctx->object_table || !ctx->identity_table) return false;
++   mtx_lock(&ctx->object_mutex);
++   bool idle = npt_context_creation_background_idle(ctx);
++   mtx_unlock(&ctx->object_mutex);
++   return idle;
++}
++
++static bool
++npt_context_creation_empty(const struct npt_context *ctx)
++{
++   return !ctx->object_table->entries && !ctx->identity_table->entries &&
++          npt_context_creation_background_idle(ctx);
+ }
+ 
+ int
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -542,6 +542,9 @@
+  * removes every imported ID and releases all COM outputs in reverse order.
+  * Success transfers one reference per ID to the normal COM_RELEASE path.
+  * This restores creation arguments only, not GPU contents or fence progress. */
++/* Serialized control owner only, with no separate fence socket/dispatcher.
++ * Accepts only contexts without any ring/background work or resource state. */
++bool npt_context_creations_quiescent(struct npt_context *ctx);
+ int npt_context_import_creations(struct npt_context *ctx, FILE *file,
+                                   uint64_t protocol_tag);
+ 
+--- a/src/neptune/npt_renderer.c
++++ b/src/neptune/npt_renderer.c
+@@ -16,6 +16,7 @@
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune_hw.h"
+ #include "npt_context.h"
++#include "npt_creation_control.h"
+ #include "npt_library.h"
+ #include "npt_profile.h"
+ 
+@@ -261,6 +262,20 @@
+    npt_context_destroy(ctx);
+ }
+ 
++int
++npt_renderer_creation_control(uint32_t ctx_id, bool import, uint64_t protocol_tag,
++                              uint64_t expected_tag, int fd, bool quiesced)
++{
++   if (!npt_state.initialized)
++      return ENOENT;
++   struct npt_context *ctx = npt_renderer_lookup_context(ctx_id);
++   if (!ctx)
++      return ENOENT;
++   if (!quiesced || !npt_context_creations_quiescent(ctx))
++      return EBUSY;
++   return npt_creation_control(ctx, import, protocol_tag, expected_tag, fd, true);
++}
++
+ bool
+ npt_renderer_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size)
+ {
+--- a/src/neptune/npt_renderer.h
++++ b/src/neptune/npt_renderer.h
+@@ -53,6 +53,12 @@
+ void
+ npt_renderer_destroy_context(uint32_t ctx_id);
+ 
++/* Internal only. Caller holds exclusive quiescence and lifetime lease and
++ * supplies a trusted negotiated tag. The render loop currently has no lease. */
++int
++npt_renderer_creation_control(uint32_t ctx_id, bool import, uint64_t protocol_tag,
++                              uint64_t expected_tag, int fd, bool quiesced);
++
+ bool
+ npt_renderer_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size);
+ 
+--- /dev/null
++++ b/src/neptune/npt_creation_control.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: MIT
++ * Internal FD adapter. This does not establish a quiescence barrier.
++ */
++#ifndef NPT_CREATION_CONTROL_H
++#define NPT_CREATION_CONTROL_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <errno.h>
++#include <unistd.h>
++#include <sys/stat.h>
++
++struct npt_context;
++int npt_context_export_creations(struct npt_context *, FILE *, uint64_t);
++int npt_context_import_creations(struct npt_context *, FILE *, uint64_t);
++
++/* Caller owns fd. expected_tag is a trusted, negotiated backend/protocol
++ * fingerprint; never derive it from the request. quiesced is a host assertion
++ * under an exclusive lease covering rings, async creates, sync/fence threads,
++ * external context operations and destruction, held until this call returns.
++ * Neither this flag nor expected_tag may be populated from wire input.
++ * FD position is consumed; caller handles seek, atomic replacement and fsync.
++ */
++static inline int
++npt_creation_control(struct npt_context *ctx, bool import, uint64_t protocol_tag,
++                     uint64_t expected_tag, int fd, bool quiesced)
++{
++   if (!quiesced)
++      return EBUSY;
++   if (!expected_tag || protocol_tag != expected_tag)
++      return EPROTO;
++   if (!ctx || fd < 0)
++      return EINVAL;
++   struct stat status;
++   if (fstat(fd, &status)) return errno;
++   if (!S_ISREG(status.st_mode) || (!import && status.st_size != 0))
++      return EINVAL;
++   off_t position = lseek(fd, 0, SEEK_CUR);
++   if (position < 0) return errno;
++   if (position != 0) return EINVAL;
++   int copy = dup(fd);
++   if (copy < 0)
++      return errno;
++   FILE *file = fdopen(copy, import ? "rb" : "wb");
++   if (!file) {
++      int err = errno;
++      close(copy);
++      return err;
++   }
++   int err = import ? npt_context_import_creations(ctx, file, protocol_tag) :
++                      npt_context_export_creations(ctx, file, protocol_tag);
++   if (fclose(file) && !err)
++      err = errno ? errno : EIO;
++   return err;
++}
++#endif
+--- /dev/null
++++ b/server/CREATION_CONTROL.md
+@@ -0,0 +1,42 @@
++# Internal Neptune creation archive control
++
++Apply virgl-neptune-render-control.patch after the combined creation-shadow
++patch. No public virglrenderer ABI is changed. Operations belong to the worker's
++context socket, not the main server's client socket: the latter stores only a
++context ID and worker record and has no backend context pointer.
++
++EXPORT_CREATIONS and IMPORT_CREATIONS carry a protocol_tag and exactly one
++SCM_RIGHTS archive FD. They return an errno reply. Malformed sizes, truncated
++headers, unknown/negative operations, and wrong FD counts close/reject the
++request using the normal worker failure path. Semantic rejection returns a
++reply and leaves the control connection usable. The receiver closes its FD
++once, including error paths; the archive adapter duplicates/borrows its input.
++Export flush errors are propagated. The caller controls the archive offset,
++atomic replacement, durability and sharing; do not share an active FD offset.
++
++This is a deliberately fail-closed protocol skeleton. Current worker dispatch
++passes quiesced=false, so online Neptune requests return EBUSY. Holding the
++renderer mutex or pausing the dispatch thread does not stop ring threads,
++async creates, backend sync workers or the independent fence socket. No
++wire-supplied flag can grant quiescence. A subsequent implementation must hold
++an exclusive host lease covering all those operations and context destruction
++through archive IO. It may then call the internal renderer facade with true.
++The default NPT_CREATION_CONTRACT_TAG is zero; an embedder must supply a trusted
++nonzero build/backend/protocol fingerprint, never echo the request's tag as the
++expected tag. The internal adapter rejects an unset/mismatched expected tag.
++No new thread-stop/barrier mechanism or proxy API is claimed here.
++
++The reusable internal adapter calls npt_context_export_creations or
++npt_context_import_creations after checking quiescence/tag/FD. The existing
++creation importer remains responsible for empty-context checks and supported
++creation graph validation. This restores only supported object creation
++arguments; GPU resources, contents, queues, bindings and fence progress are
++not archived or restored.
++
++Run `sh tests/run_npt_render_control_test.sh` on a POSIX host. The standalone
++host test compiles the production protocol definitions and FD adapter with
++-Wall -Wextra -Werror and mock npt_context archive entry points. It checks
++unknown/unset tags, non-quiesced calls, every truncated request length, missing
++and excess FDs, an SCM_RIGHTS round trip, both backend calls, backend error
++propagation and borrowed-FD lifetime. It does not assert full GPU restoration
++or a production worker quiescence implementation.
+--- /dev/null
++++ b/tests/npt_render_control_test.c
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: MIT
++ * Host protocol/FD-adapter test. Backend functions are mocks: no GPU required.
++ */
++#include <assert.h>
++#include <stddef.h>
++#include <string.h>
++#include <sys/socket.h>
++#include "../server/render_protocol.h"
++#include "../src/neptune/npt_creation_control.h"
++
++struct npt_context { int unused; };
++static int exports, imports, backend_error;
++int npt_context_export_creations(struct npt_context *ctx, FILE *file, uint64_t tag)
++{
++   assert(ctx && tag == 123);
++   exports++;
++   if (backend_error) return backend_error;
++   return fwrite("archive", 1, 7, file) == 7 ? 0 : EIO;
++}
++int npt_context_import_creations(struct npt_context *ctx, FILE *file, uint64_t tag)
++{
++   char buf[7];
++   assert(ctx && tag == 123);
++   imports++;
++   if (backend_error) return backend_error;
++   return fread(buf, 1, sizeof(buf), file) == sizeof(buf) &&
++          !memcmp(buf, "archive", sizeof(buf)) ? 0 : EINVAL;
++}
++
++int main(void)
++{
++   struct npt_context ctx = {0};
++   FILE *archive = tmpfile();
++   assert(archive);
++   int fd = fileno(archive);
++   assert(npt_creation_control(&ctx, false, 123, 123, fd, false) == EBUSY);
++   assert(npt_creation_control(&ctx, false, 124, 123, fd, true) == EPROTO);
++   assert(npt_creation_control(&ctx, false, 123, 0, fd, true) == EPROTO);
++   assert(!exports && !imports && ftell(archive) == 0);
++
++   /* SCM_RIGHTS duplicates the archive descriptor into the receiver. */
++   int sockets[2];
++   assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets) == 0);
++   struct render_context_op_creation_request request = {
++      .header.op = RENDER_CONTEXT_OP_EXPORT_CREATIONS, .protocol_tag = 123,
++   };
++   union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } control;
++   memset(&control, 0, sizeof(control));
++   struct iovec iov = { &request, sizeof(request) };
++   struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
++      .msg_control = control.data, .msg_controllen = sizeof(control.data) };
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   cmsg->cmsg_level = SOL_SOCKET; cmsg->cmsg_type = SCM_RIGHTS;
++   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++   memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
++   assert(sendmsg(sockets[0], &msg, 0) == sizeof(request));
++   memset(&request, 0, sizeof(request));
++   assert(recvmsg(sockets[1], &msg, 0) == sizeof(request));
++   int received;
++   memcpy(&received, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof(received));
++   assert(render_context_creation_request_valid(sizeof(request), 1));
++   for (size_t size = 0; size < sizeof(request); size++)
++      assert(!render_context_creation_request_valid(size, 1));
++   assert(!render_context_creation_request_valid(sizeof(request) + 1, 1));
++   assert(!render_context_creation_request_valid(sizeof(request), 0));
++   assert(!render_context_creation_request_valid(sizeof(request), 2));
++   assert(npt_creation_control(&ctx, false, request.protocol_tag, 123, received, true) == 0);
++   assert(lseek(received, 0, SEEK_SET) == 0);
++   assert(npt_creation_control(&ctx, true, 123, 123, received, true) == 0);
++   assert(exports == 1 && imports == 1);
++   assert(npt_creation_control(&ctx, false, 123, 123, received, true) == EINVAL);
++   assert(npt_creation_control(&ctx, true, 123, 123, received, true) == EINVAL);
++   assert(lseek(received, 0, SEEK_SET) == 0);
++   assert(npt_creation_control(&ctx, false, 123, 123, received, true) == EINVAL);
++   assert(lseek(received, 0, SEEK_END) == 7);
++   assert(lseek(received, 0, SEEK_SET) == 0);
++   backend_error = ENOTSUP;
++   assert(npt_creation_control(&ctx, true, 123, 123, received, true) == ENOTSUP);
++   assert(lseek(received, 0, SEEK_SET) == 0); /* borrowed fd remains open */
++   close(received); close(sockets[0]); close(sockets[1]); fclose(archive);
++   puts("render control: tag/quiescence/truncation/FD counts/SCM_RIGHTS/export/import passed");
++   return 0;
++}
+--- /dev/null
++++ b/tests/run_npt_render_control_test.sh
+@@ -0,0 +1,9 @@
++#!/bin/sh
++# No GPU/backend, generated headers or configured Meson build required.
++set -eu
++root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT HUP INT TERM
++${CC:-cc} ${CFLAGS:-} -std=gnu11 -Wall -Wextra -Werror -I"$root/src" \
++   "$root/tests/npt_render_control_test.c" -o "$out/test"
++"$out/test"

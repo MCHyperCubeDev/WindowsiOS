@@ -1,0 +1,14 @@
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -3117,9 +3117,9 @@
+             },
+             this, 0, &syncRet);
+-        virtio_device_reset(&m_VioDev);
+-        virtio_delete_queues(&m_VioDev);
+         ctrlQueue.Close();
+         m_CursorQueue.Close();
++        virtio_device_reset(&m_VioDev);
++        virtio_delete_queues(&m_VioDev);
+         virtio_device_shutdown(&m_VioDev);
+         vidpn.Powerdown();
+     }

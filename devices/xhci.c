@@ -24,7 +24,10 @@ enum {
     TRB_TRANSFER_EVENT = 32, TRB_CMD_COMPLETION = 33, TRB_PORT_STATUS = 34,
 };
 /* Completion codes. */
-enum { CC_SUCCESS = 1, CC_TRB_ERROR = 5, CC_STALL = 6, CC_SLOTS_FULL = 9, CC_SHORT_PACKET = 13, CC_CONTEXT_STATE = 19 };
+enum {
+    CC_SUCCESS = 1, CC_USB_TRANSACTION_ERROR = 4, CC_TRB_ERROR = 5, CC_STALL = 6,
+    CC_SLOTS_FULL = 9, CC_SHORT_PACKET = 13, CC_CONTEXT_STATE = 19,
+};
 
 /* PORTSC bits. */
 #define PORT_CCS (1u << 0)
@@ -124,6 +127,53 @@ static const uint8_t tab_config_desc[34] = {
     7, 5, 0x81, 3, 8, 0, 1,                                       /* EP1 IN, 8 bytes max, 1 ms */
 };
 
+#define TOUCH_CONTACT_DESC \
+    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, \
+    0x55, 0x00, 0x65, 0x00, 0x35, 0x00, 0x45, 0x00, \
+    0x09, 0x42, 0x09, 0x47, 0x15, 0x00, 0x25, 0x01, \
+    0x75, 0x01, 0x95, 0x02, 0x81, 0x02, \
+    0x75, 0x06, 0x95, 0x01, 0x81, 0x03, \
+    0x09, 0x51, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, \
+    0x05, 0x01, 0x15, 0x00, 0x26, 0xff, 0x7f, \
+    0x55, 0x0e, 0x65, 0x11, 0x35, 0x00, \
+    0x46, 0x40, 0x06, 0x09, 0x30, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, \
+    0x46, 0x84, 0x03, 0x09, 0x31, 0x81, 0x02, 0xc0
+
+/* Five fixed contact collections: tip/confidence, contact ID, X and Y. */
+static const uint8_t touch_report_desc[] = {
+    0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x01,
+    TOUCH_CONTACT_DESC, TOUCH_CONTACT_DESC, TOUCH_CONTACT_DESC, TOUCH_CONTACT_DESC, TOUCH_CONTACT_DESC,
+    0x05, 0x0d, 0x55, 0x00, 0x65, 0x00, 0x35, 0x00, 0x45, 0x00,
+    0x09, 0x54, 0x15, 0x00, 0x25, HV_TOUCH_CONTACTS,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    0x85, 0x02, 0x09, 0x55, 0xb1, 0x02, 0xc0,
+};
+#undef TOUCH_CONTACT_DESC
+
+static const uint8_t touch_device_desc[18] = {
+    18, 1, 0x00, 0x02, 0, 0, 0, 64,
+    0x27, 0x06, 0x10, 0x00, 0x00, 0x01, 1, 8, 9, 1,
+};
+
+static const uint8_t touch_config_desc[34] = {
+    9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+    9, 4, 0, 0, 1, 3, 0, 0, 0,
+    9, 0x21, 0x11, 0x01, 0, 1, 0x22,
+    sizeof touch_report_desc & 0xff, sizeof touch_report_desc >> 8,
+    7, 5, 0x81, 3, 64, 0, 1,
+};
+
+static const uint8_t cd_device_desc[18] = {
+    18, 1, 0, 2, 0, 0, 0, 64, 0x09, 0x12, 0x01, 0x57, 0, 1, 1, 6, 7, 1,
+};
+
+static const uint8_t cd_config_desc[32] = {
+    9, 2, 32, 0, 1, 1, 0, 0x80, 50,
+    9, 4, 0, 0, 2, 8, 6, 0x50, 0,
+    7, 5, 0x01, 2, 0, 2, 0,
+    7, 5, 0x82, 2, 0, 2, 0,
+};
+
 static const char *const strings[] = {
     NULL,
     "WindowsiOS",
@@ -131,6 +181,10 @@ static const char *const strings[] = {
     "KBD01",
     "WindowsiOS USB Tablet",
     "TAB01",
+    "ARM64 Driver CD-ROM",
+    "VIRTIOARM64",
+    "WindowsiOS Multi-touch Screen",
+    "TOUCH01",
 };
 
 static int xlog(void) {
@@ -225,6 +279,23 @@ static void transfer_event_ed(HvXhci *x, int target, uint64_t ev_data, int cc, u
              (1u << 2) /* ED=1 */ | TRB_TRANSFER_EVENT << 10 | (uint32_t)dci << 16 | (uint32_t)slot << 24);
 }
 
+static int host_control(HvXhci *x, const uint8_t setup[8], uint8_t *data, uint16_t length) {
+    HvUsbHostDevice *host = &x->host_device;
+    if (!x->host_connected || !host->control) return -1;
+    uint16_t value = (uint16_t)(setup[2] | setup[3] << 8);
+    uint16_t index = (uint16_t)(setup[4] | setup[5] << 8);
+    return host->control(host->opaque, setup[0], setup[1], value, index, data, length);
+}
+
+static int host_bulk_dci(const HvXhci *x, int dci) {
+    if (!x->host_connected) return -1;
+    if (dci == (int)(x->host_device.bulk_in_endpoint & 0x7f) * 2 + 1)
+        return x->host_device.bulk_in_endpoint;
+    if (dci == (int)(x->host_device.bulk_out_endpoint & 0x7f) * 2)
+        return x->host_device.bulk_out_endpoint;
+    return -1;
+}
+
 /* ---- rings ---- */
 
 static int ring_peek(HvXhci *x, HvXhciRing *r, uint32_t trb[4], uint64_t *at) {
@@ -262,10 +333,14 @@ static void set_ep_state(HvXhci *x, int slot, int dci, uint32_t state) {
     wr(x, ctx, &dw0, 4);
 }
 
-/* ---- control requests for Port 1 (Keyboard) and Port 2 (Tablet) ---- */
+/* ---- control requests ---- */
 
 static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *out, int max) {
     int is_tab = sl->port == 2;
+    int is_touch = sl->port == 5;
+    int is_host = sl->port == HV_XHCI_HOST_PORT;
+    int cd_index = sl->port >= 3 && sl->port <= 4 ? sl->port - 3 : -1;
+    int is_cd = cd_index >= 0;
     uint8_t type = setup[0], req = setup[1];
     uint16_t value = (uint16_t)(setup[2] | setup[3] << 8);
     if (xlog()) fprintf(stderr, "xhci port %d: request %02x %02x value %04x len %u\n", sl->port, type, req, value, setup[6] | setup[7] << 8);
@@ -274,16 +349,22 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
     int len = 0;
     uint8_t tmp[128];
 
-    const uint8_t *dev_d = is_tab ? tab_device_desc : kbd_device_desc;
-    const uint8_t *cfg_d = is_tab ? tab_config_desc : kbd_config_desc;
-    const uint8_t *rep_d = is_tab ? tab_report_desc : kbd_report_desc;
-    int rep_d_len = is_tab ? (int)sizeof(tab_report_desc) : (int)sizeof(kbd_report_desc);
+    const uint8_t *dev_d = is_host ? x->host_device.device_descriptor :
+        is_cd ? cd_device_desc : is_touch ? touch_device_desc : is_tab ? tab_device_desc : kbd_device_desc;
+    const uint8_t *cfg_d = is_host ? x->host_device.configuration_descriptor :
+        is_cd ? cd_config_desc : is_touch ? touch_config_desc : is_tab ? tab_config_desc : kbd_config_desc;
+    const uint8_t *rep_d = is_touch ? touch_report_desc : is_tab ? tab_report_desc : kbd_report_desc;
+    int rep_d_len = is_touch ? (int)sizeof(touch_report_desc) :
+        is_tab ? (int)sizeof(tab_report_desc) : (int)sizeof(kbd_report_desc);
 
     if (type == 0x80 && req == 6) { /* GET_DESCRIPTOR (device) */
         uint8_t dt = value >> 8, idx = value & 0xff;
         if (dt == 1) src = dev_d, len = 18;
-        else if (dt == 2) src = cfg_d, len = 34;
+        else if (dt == 2) src = cfg_d, len = is_host ? (int)x->host_device.configuration_length :
+            is_cd ? sizeof cd_config_desc :
+            is_touch ? sizeof touch_config_desc : is_tab ? sizeof tab_config_desc : sizeof kbd_config_desc;
         else if (dt == 3) {
+            if (is_host) return host_control(x, setup, out, (uint16_t)max);
             if (idx == 0) {
                 tmp[0] = 4, tmp[1] = 3, tmp[2] = 0x09, tmp[3] = 0x04;
                 src = tmp, len = 4;
@@ -294,8 +375,34 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
                 for (int i = 0; i < n; i++) tmp[2 + 2 * i] = (uint8_t)s[i], tmp[3 + 2 * i] = 0;
                 src = tmp, len = 2 + 2 * n;
             } else return -1;
-        } else return -1;
-    } else if (type == 0x81 && req == 6) { /* GET_DESCRIPTOR (interface): HID, report */
+        } else return is_host ? host_control(x, setup, out, (uint16_t)max) : -1;
+    } else if (is_cd && type == 0xa1 && req == 0xfe) {
+        tmp[0] = 0;
+        src = tmp, len = 1;
+    } else if (is_cd && type == 0x21 && req == 0xff) {
+        hv_usb_cdrom_reset(&x->cdrom[cd_index]);
+        return 0;
+    } else if (is_cd && (type & 0x60) == 0x20) {
+        return -1;
+    } else if (is_host) {
+        if ((type == 0x80 || type == 0x81) && req == 0) { /* GET_STATUS */
+            tmp[0] = 0, tmp[1] = 0;
+            src = tmp, len = 2;
+        } else if (type == 0x80 && req == 8) { /* GET_CONFIGURATION */
+            tmp[0] = (uint8_t)sl->configured;
+            src = tmp, len = 1;
+        } else if (type == 0x00 && req == 9) { /* SET_CONFIGURATION */
+            sl->configured = value & 0xff;
+            return 0;
+        } else if (type == 0x81 && req == 10) { /* GET_INTERFACE */
+            tmp[0] = 0;
+            src = tmp, len = 1;
+        } else if ((type & 0x80) || ((uint16_t)(setup[6] | setup[7] << 8) == 0)) {
+            return host_control(x, setup, out, (uint16_t)max);
+        } else {
+            return 0; /* Control OUT payload is forwarded after its DATA stage. */
+        }
+    } else if (!is_cd && type == 0x81 && req == 6) { /* GET_DESCRIPTOR (interface): HID, report */
         if ((value >> 8) == 0x22) src = rep_d, len = rep_d_len;
         else if ((value >> 8) == 0x21) src = cfg_d + 18, len = 9;
         else return -1;
@@ -312,8 +419,21 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
         tmp[0] = 0;
         src = tmp, len = 1;
     } else if (type == 0xa1 && req == 1) { /* GET_REPORT */
-        if (is_tab) src = x->tab_state, len = 6;
-        else src = x->state, len = 8;
+        if (is_touch && value == 0x0302) {
+            tmp[0] = 2;
+            tmp[1] = HV_TOUCH_CONTACTS;
+            src = tmp, len = 2;
+        } else if (is_touch && value == 0x0101) {
+            pthread_mutex_lock(&x->mu);
+            memcpy(tmp, x->touch_state, sizeof x->touch_state);
+            pthread_mutex_unlock(&x->mu);
+            src = tmp, len = sizeof x->touch_state;
+        } else if (is_touch) return -1;
+        else if (is_tab) src = x->tab_state, len = 6;
+        else if ((value >> 8) == 2) {
+            tmp[0] = (uint8_t)atomic_load(&x->keyboard_leds);
+            src = tmp, len = 1;
+        } else src = x->state, len = 8;
     } else if (type == 0xa1 && req == 2) { /* GET_IDLE */
         tmp[0] = sl->idle;
         src = tmp, len = 1;
@@ -342,8 +462,9 @@ static void run_ep0(HvXhci *x, int slot) {
     HvXhciRing *r = &sl->ep[1];
     uint32_t trb[4];
     uint64_t at;
-    uint8_t setup[8], reply[256];
+    uint8_t setup[8], reply[HV_USB_HOST_DESCRIPTOR_MAX];
     int reply_len = 0, reply_off = 0, stalled = 0, td_short = 0;
+    int host_data_out = 0;
     uint32_t edtla = 0;
     while (ring_peek(x, r, trb, &at)) {
         int type = (trb[3] >> 10) & 0x3f;
@@ -353,9 +474,15 @@ static void run_ep0(HvXhci *x, int slot) {
         if (type == TRB_SETUP) {
             memcpy(setup, trb, 8);
             uint16_t wlen = (uint16_t)(setup[6] | setup[7] << 8);
-            reply_len = control(x, sl, setup, reply, wlen < sizeof reply ? wlen : (int)sizeof reply);
             reply_off = 0;
-            stalled = reply_len < 0;
+            host_data_out = sl->port == HV_XHCI_HOST_PORT && !(setup[0] & 0x80) && wlen;
+            if (host_data_out) {
+                reply_len = wlen <= sizeof reply ? wlen : 0;
+                stalled = !reply_len;
+            } else {
+                reply_len = control(x, sl, setup, reply, wlen < sizeof reply ? wlen : (int)sizeof reply);
+                stalled = reply_len < 0;
+            }
             edtla = 0;
             td_short = 0;
             ring_advance(r);
@@ -379,7 +506,21 @@ static void run_ep0(HvXhci *x, int slot) {
                 if (n) wr(x, buf, reply + reply_off, n);
                 reply_off += (int)n;
             } else {
-                n = want;
+                if (host_data_out && !stalled) {
+                    uint32_t copy = want;
+                    if (copy > (uint32_t)(reply_len - reply_off)) copy = (uint32_t)(reply_len - reply_off);
+                    if (copy && hv_phys_read(x->m, buf, reply + reply_off, copy) != 0) {
+                        stalled = 1;
+                        copy = 0;
+                    }
+                    reply_off += (int)copy;
+                    n = copy;
+                    if (copy < want) stalled = 1;
+                } else if (sl->port == 1 && setup[0] == 0x21 && setup[1] == 9 && setup[3] == 2 && want) {
+                    uint8_t leds = 0;
+                    if (!hv_phys_read(x->m, buf, &leds, 1)) atomic_store(&x->keyboard_leds, leds & 31u);
+                }
+                if (!host_data_out) n = want;
             }
             edtla += n;
             if (n < want) td_short = 1;
@@ -399,6 +540,9 @@ static void run_ep0(HvXhci *x, int slot) {
             }
         } else if (type == TRB_STATUS) {
             ring_advance(r);
+            if (host_data_out && !stalled && reply_off == reply_len &&
+                host_control(x, setup, reply, (uint16_t)reply_len) < 0)
+                stalled = 1;
             if (stalled) {
                 if (xlog()) fprintf(stderr, "xhci port %d: EP0 STALL on STATUS\n", sl->port);
                 transfer_event(x, at, CC_STALL, 0, slot, 1);
@@ -423,6 +567,122 @@ static void run_ep0(HvXhci *x, int slot) {
             if (ioc) transfer_event(x, at, CC_SUCCESS, 0, slot, 1);
         }
     }
+}
+
+static void host_queue_copy_in(HvXhci *x, uint8_t *out, uint32_t length) {
+    uint32_t first = HV_USB_HOST_IN_MAX - (x->host_in_head % HV_USB_HOST_IN_MAX);
+    if (first > length) first = length;
+    memcpy(out, x->host_in + x->host_in_head % HV_USB_HOST_IN_MAX, first);
+    if (first < length)
+        memcpy(out + first, x->host_in, length - first);
+    x->host_in_head += length;
+}
+
+static void run_host_bulk(HvXhci *x, int slot, int dci) {
+    HvXhciSlot *sl = &x->slots[slot];
+    uint8_t endpoint = (uint8_t)host_bulk_dci(x, dci);
+    if (endpoint == 0xff || !sl->ep_running[dci]) return;
+    int in = !!(endpoint & 0x80);
+    HvXhciRing *ring = &sl->ep[dci];
+    for (int guard = 0; guard < 32 && sl->ep_running[dci]; guard++) {
+        if (in) {
+            pthread_mutex_lock(&x->mu);
+            uint32_t available = x->host_in_tail - x->host_in_head;
+            pthread_mutex_unlock(&x->mu);
+            if (!available) return;
+        }
+        HvXhciRing scan = *ring;
+        uint32_t trb[4];
+        uint64_t at;
+        int complete = 0, entries = 0;
+        while (entries < 256 && ring_peek(x, &scan, trb, &at)) {
+            entries++;
+            ring_advance(&scan);
+            if (!(trb[3] & (1u << 4))) { complete = 1; break; }
+        }
+        if (!complete) return;
+
+        uint32_t transferred = 0;
+        int ended = 0, short_packet = 0;
+        for (int entry = 0; entry < entries; entry++) {
+            if (!ring_peek(x, ring, trb, &at)) return;
+            int type = (trb[3] >> 10) & 0x3f;
+            uint32_t want = trb[2] & 0x1ffff, done = 0;
+            uint64_t address = (uint64_t)trb[1] << 32 | trb[0];
+            ring_advance(ring);
+            if (type == TRB_EVENT_DATA) {
+                if (trb[3] & (1u << 5))
+                    transfer_event_ed(x, trb[2] >> 22, address,
+                        short_packet ? CC_SHORT_PACKET : CC_SUCCESS, transferred, slot, dci);
+                continue;
+            }
+            int immediate = !!(trb[3] & (1u << 6));
+            if (type != TRB_NORMAL || (immediate && (in || want > 8))) {
+                transfer_event(x, at, CC_TRB_ERROR, want, slot, dci);
+                sl->ep_running[dci] = 0;
+                set_ep_state(x, slot, dci, 2);
+                return;
+            }
+            while (!ended && done < want) {
+                uint8_t buffer[4096];
+                uint32_t count = want - done;
+                if (count > sizeof buffer) count = sizeof buffer;
+                int result;
+                if (in) {
+                    pthread_mutex_lock(&x->mu);
+                    uint32_t available = x->host_in_tail - x->host_in_head;
+                    if (count > available) count = available;
+                    if (count) host_queue_copy_in(x, buffer, count);
+                    pthread_mutex_unlock(&x->mu);
+                    if (!count) { ended = short_packet = 1; break; }
+                    if (hv_phys_write(x->m, address + done, buffer, count) != 0) result = -1;
+                    else result = (int)count;
+                } else {
+                    if (immediate) memcpy(buffer, (const uint8_t *)trb + done, count);
+                    if (!immediate && hv_phys_read(x->m, address + done, buffer, count) != 0) result = -1;
+                    else if (!x->host_connected || !x->host_device.bulk) result = -1;
+                    else result = x->host_device.bulk(x->host_device.opaque, endpoint, buffer, (uint16_t)count);
+                }
+                if (result <= 0) {
+                    if (xlog())
+                        fprintf(stderr, "xhci host bulk OUT 0x%02x failed: result=%d want=%u done=%u\n",
+                            endpoint, result, want, done);
+                    transfer_event(x, at, CC_USB_TRANSACTION_ERROR, want - done, slot, dci);
+                    sl->ep_running[dci] = 0;
+                    set_ep_state(x, slot, dci, 2);
+                    return;
+                }
+                done += (uint32_t)result;
+                if ((uint32_t)result < count) ended = short_packet = 1;
+            }
+            transferred += done;
+            if (done < want) short_packet = 1;
+            if ((trb[3] & (1u << 5)) || ((trb[3] & 4) && done < want))
+                transfer_event(x, at, short_packet ? CC_SHORT_PACKET : CC_SUCCESS, want - done, slot, dci);
+            if (ended) {
+                while (entry + 1 < entries) {
+                    if (!ring_peek(x, ring, trb, &at)) return;
+                    int event_data = ((trb[3] >> 10) & 0x3f) == TRB_EVENT_DATA;
+                    ring_advance(ring);
+                    entry++;
+                    if (event_data && (trb[3] & (1u << 5)))
+                        transfer_event_ed(x, trb[2] >> 22, (uint64_t)trb[1] << 32 | trb[0],
+                            short_packet ? CC_SHORT_PACKET : CC_SUCCESS, transferred, slot, dci);
+                }
+                return;
+            }
+        }
+    }
+}
+
+static void run_host(HvXhci *x) {
+    if (!(x->usbcmd & 1) || !x->host_connected || !x->host_slot) return;
+    int slot = x->host_slot;
+    if (slot < 1 || slot > HV_XHCI_SLOTS || !x->slots[slot].used) return;
+    int dci = (int)(x->host_device.bulk_in_endpoint & 0x7f) * 2 + 1;
+    if (x->host_device.bulk_in_endpoint) run_host_bulk(x, slot, dci);
+    dci = (int)(x->host_device.bulk_out_endpoint & 0x7f) * 2;
+    if (x->host_device.bulk_out_endpoint) run_host_bulk(x, slot, dci);
 }
 
 static int deliver_hid_in(HvXhci *x, int slot, const uint8_t *report, uint32_t rep_len) {
@@ -497,7 +757,94 @@ static void run_ep_in(HvXhci *x) {
                 fprintf(stderr, "xhci: delivered tab report #%llu (btn=%02x)\n", (unsigned long long)x->delivered, rep[0]);
         }
     }
+    if (x->touch_slot && x->slots[x->touch_slot].ep_running[HID_DCI_IN]) {
+        int slot = x->touch_slot;
+        while (x->touch_head != x->touch_tail) {
+            const uint8_t *rep = x->touch_reports[x->touch_head % HV_XHCI_REPORTS];
+            if (!deliver_hid_in(x, slot, rep, sizeof x->touch_state)) break;
+            memcpy(x->touch_delivered, rep, sizeof x->touch_delivered);
+            x->touch_head++;
+            x->delivered++;
+        }
+    }
     pthread_mutex_unlock(&x->mu);
+}
+
+static void run_cd_bulk(HvXhci *x, int slot, int dci) {
+    HvXhciSlot *sl = &x->slots[slot];
+    int cd_index = sl->port - 3;
+    HvUsbCdrom *cd = &x->cdrom[cd_index];
+    HvXhciRing *ring = &sl->ep[dci];
+    for (int guard = 0; guard < 32 && sl->ep_running[dci]; guard++) {
+        if (dci == 5 && !cd->phase) return;
+        HvXhciRing scan = *ring;
+        uint32_t trb[4];
+        uint64_t at;
+        int complete = 0, entries = 0;
+        while (entries < 256 && ring_peek(x, &scan, trb, &at)) {
+            entries++;
+            ring_advance(&scan);
+            if (!(trb[3] & (1u << 4))) { complete = 1; break; }
+        }
+        if (!complete) return;
+        uint32_t transferred = 0;
+        int ended = 0, short_packet = 0;
+        for (int entry = 0; entry < entries; entry++) {
+            if (!ring_peek(x, ring, trb, &at)) return;
+            int type = (trb[3] >> 10) & 0x3f;
+            uint32_t want = trb[2] & 0x1ffff, done = 0;
+            uint64_t address = (uint64_t)trb[1] << 32 | trb[0];
+            ring_advance(ring);
+            if (type == TRB_EVENT_DATA) {
+                if (trb[3] & (1u << 5))
+                    transfer_event_ed(x, trb[2] >> 22, address,
+                        short_packet ? CC_SHORT_PACKET : CC_SUCCESS, transferred, slot, dci);
+                continue;
+            }
+            if (type != TRB_NORMAL || ((trb[3] & (1u << 6)) && (dci == 5 || want > 8))) {
+                transfer_event(x, at, CC_TRB_ERROR, want, slot, dci);
+                sl->ep_running[dci] = 0;
+                set_ep_state(x, slot, dci, 2);
+                return;
+            }
+            while (!ended && done < want) {
+                uint8_t buffer[4096];
+                uint32_t count = want - done;
+                if (count > sizeof buffer) count = sizeof buffer;
+                if (dci == 2) {
+                    if (trb[3] & (1u << 6)) memcpy(buffer, trb, count);
+                    else if (hv_phys_read(x->m, address + done, buffer, count) != 0) count = 0;
+                }
+                int phase = cd->phase;
+                int result = !count ? -1 : dci == 5 ?
+                    hv_usb_cdrom_in(cd, buffer, count) :
+                    hv_usb_cdrom_out(cd, buffer, count);
+                if (result < 0 || (dci == 5 && result &&
+                    hv_phys_write(x->m, address + done, buffer, (uint32_t)result) != 0)) {
+                    transfer_event(x, at, CC_STALL, want - done, slot, dci);
+                    sl->ep_running[dci] = 0;
+                    set_ep_state(x, slot, dci, 2);
+                    return;
+                }
+                done += (uint32_t)result;
+                if ((uint32_t)result < count || cd->phase != phase) ended = 1;
+            }
+            transferred += done;
+            if (done < want) short_packet = 1;
+            if ((trb[3] & (1u << 5)) || ((trb[3] & 4) && done < want))
+                transfer_event(x, at, short_packet ? CC_SHORT_PACKET : CC_SUCCESS, want - done, slot, dci);
+        }
+    }
+}
+
+static void run_cd(HvXhci *x) {
+    if (!(x->usbcmd & 1)) return;
+    for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
+        if (!x->slots[slot].used || x->slots[slot].port < 3 || x->slots[slot].port > 4) continue;
+        if (!x->cdrom[x->slots[slot].port - 3].disk) continue;
+        run_cd_bulk(x, slot, 2);
+        run_cd_bulk(x, slot, 5);
+    }
 }
 
 /* ---- commands ---- */
@@ -534,6 +881,8 @@ static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
     x->slots[slot].idle = 0;
     if (port == 1) x->kbd_slot = slot;
     else if (port == 2) x->tab_slot = slot;
+    else if (port == 5) x->touch_slot = slot;
+    else if (port == HV_XHCI_HOST_PORT && !bsr) x->host_slot = slot;
     init_ring_from_ctx(x, slot, 1);
     return CC_SUCCESS;
 }
@@ -603,6 +952,8 @@ static void run_commands(HvXhci *x) {
             if (slot >= 1 && slot <= HV_XHCI_SLOTS) {
                 if (slot == x->kbd_slot) x->kbd_slot = 0;
                 if (slot == x->tab_slot) x->tab_slot = 0;
+                if (slot == x->touch_slot) x->touch_slot = 0;
+                if (slot == x->host_slot) x->host_slot = 0;
                 memset(&x->slots[slot], 0, sizeof x->slots[slot]);
             }
             break;
@@ -686,8 +1037,38 @@ static void run_commands(HvXhci *x) {
 
 static void ports_connect_init(HvXhci *x) {
     for (int p = 0; p < HV_XHCI_PORTS; p++) {
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | ((uint32_t)SPEED_FULL << PORT_SPEED_SHIFT) | (7u << PORT_PLS_SHIFT);
+        x->portsc[p] = PORT_PP;
+        if (p < 2 || p == 4)
+            x->portsc[p] |= PORT_CCS | PORT_CSC | ((uint32_t)SPEED_FULL << PORT_SPEED_SHIFT) | (7u << PORT_PLS_SHIFT);
     }
+    for (int p = 2; p < 4; p++) {
+        if (x->cdrom[p - 2].disk)
+            x->portsc[p] |= PORT_CCS | PORT_CSC | (SPEED_HIGH << PORT_SPEED_SHIFT) | (7u << PORT_PLS_SHIFT);
+    }
+    if (x->host_connected) {
+        int p = HV_XHCI_HOST_PORT - 1;
+        uint32_t speed = x->host_device.speed >= SPEED_FULL && x->host_device.speed <= 4 ?
+            x->host_device.speed : SPEED_HIGH;
+        x->portsc[p] |= PORT_CCS | PORT_CSC | (speed << PORT_SPEED_SHIFT) | (7u << PORT_PLS_SHIFT);
+    }
+}
+
+int hv_xhci_mount_cdrom(HvXhci *x, int port, HvDisk *disk) {
+    if (!x || !disk || disk->fd < 0 || !disk->readonly || disk->size < 2048 ||
+        disk->size % 2048 || disk->size / 2048 > UINT32_MAX || port < 3 || port > 4) return -1;
+    hv_dev_lock(x->m);
+    int index = port - 3;
+    int result = x->cdrom[index].disk ? -1 : 0;
+    if (!result) {
+        x->cdrom[index].disk = disk;
+        hv_usb_cdrom_reset(&x->cdrom[index]);
+        x->portsc[port - 1] = PORT_PP | PORT_CCS | PORT_CSC |
+            (SPEED_HIGH << PORT_SPEED_SHIFT) | (7u << PORT_PLS_SHIFT);
+        port_event(x, port - 1);
+    }
+    hv_dev_unlock(x->m);
+    if (!result) hv_machine_wake(x->m);
+    return result;
 }
 
 static void port_write(HvXhci *x, int p, uint32_t v) {
@@ -727,16 +1108,30 @@ static void reset(HvXhci *x) {
     memset(x->slots, 0, sizeof x->slots);
     x->kbd_slot = 0;
     x->tab_slot = 0;
+    x->touch_slot = 0;
+    x->host_slot = 0;
+    pthread_mutex_lock(&x->mu);
+    x->host_in_head = x->host_in_tail = 0;
+    x->touch_head = x->touch_tail = 0;
+    x->touch_next_report_ns = 0;
+    memset(x->touch_state, 0, sizeof x->touch_state);
+    memset(x->touch_delivered, 0, sizeof x->touch_delivered);
+    x->touch_state[0] = x->touch_delivered[0] = 1;
+    pthread_mutex_unlock(&x->mu);
+    for (int index = 0; index < 2; index++) hv_usb_cdrom_reset(&x->cdrom[index]);
     ports_connect_init(x);
     update_irq(x);
 }
 
-static uint32_t current_mfindex(const HvXhci *x) {
-    if (!(x->usbcmd & 1)) return 0;
+static uint64_t monotonic_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    return (uint32_t)((ns / 125000ull) & 0x3fffu);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint32_t current_mfindex(const HvXhci *x) {
+    if (!(x->usbcmd & 1)) return 0;
+    return (uint32_t)((monotonic_ns() / 125000ull) & 0x3fffu);
 }
 
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
@@ -889,6 +1284,9 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             if (state != 1) set_ep_state(x, slot, dci, 1);
             x->slots[slot].ep_running[dci] = 1;
             if (dci == 1) run_ep0(x, slot);
+            else if (x->slots[slot].port >= 3 && x->slots[slot].port <= 4 &&
+                     (dci == 2 || dci == 5)) run_cd(x);
+            else if (x->slots[slot].port == HV_XHCI_HOST_PORT) run_host_bulk(x, slot, dci);
             else if (dci == HID_DCI_IN) run_ep_in(x);
         }
     }
@@ -914,8 +1312,36 @@ void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
     }
     if (x->rtail - x->rhead < HV_XHCI_REPORTS)
         memcpy(x->reports[x->rtail++ % HV_XHCI_REPORTS], s, 8);
+    else
+        memcpy(x->reports[(x->rtail - 1) % HV_XHCI_REPORTS], s, 8);
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
+}
+
+void hv_xhci_release_keys(HvXhci *x) {
+    if (!x) return;
+    pthread_mutex_lock(&x->mu);
+    memset(x->state, 0, sizeof x->state);
+    x->rtail = x->rhead;
+    memset(x->reports[x->rtail++ % HV_XHCI_REPORTS], 0, 8);
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+}
+
+int hv_xhci_keystroke(HvXhci *x, uint8_t usage, int shifted) {
+    if (!x || usage < 4 || usage > 0x38) return 0;
+    const uint8_t released[8] = {0};
+    const uint8_t pressed[8] = {shifted ? 2 : 0, 0, usage};
+    pthread_mutex_lock(&x->mu);
+    if (x->rhead != x->rtail || memcmp(x->state, released, sizeof released)) {
+        pthread_mutex_unlock(&x->mu);
+        return 0;
+    }
+    memcpy(x->reports[x->rtail++ % HV_XHCI_REPORTS], pressed, sizeof pressed);
+    memcpy(x->reports[x->rtail++ % HV_XHCI_REPORTS], released, sizeof released);
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+    return 1;
 }
 
 void hv_xhci_tablet(HvXhci *x, int abs_x, int abs_y, uint8_t buttons, int8_t wheel) {
@@ -951,6 +1377,73 @@ void hv_xhci_tablet(HvXhci *x, int abs_x, int abs_y, uint8_t buttons, int8_t whe
     hv_machine_wake(x->m);
 }
 
+static int touch_same_contacts(const uint8_t *previous, const uint8_t *report) {
+    if (previous[HV_TOUCH_REPORT_SIZE - 1] != report[HV_TOUCH_REPORT_SIZE - 1]) return 0;
+    for (unsigned index = 0; index < HV_TOUCH_CONTACTS; index++) {
+        unsigned offset = 1 + index * 6;
+        if (previous[offset] != report[offset] || previous[offset + 1] != report[offset + 1]) return 0;
+    }
+    return 1;
+}
+
+static void touch_enqueue(HvXhci *x, const uint8_t *report) {
+    if (x->touch_tail != x->touch_head) {
+        uint8_t *previous = x->touch_reports[(x->touch_tail - 1) % HV_XHCI_REPORTS];
+        if (touch_same_contacts(previous, report)) {
+            memcpy(previous, report, HV_TOUCH_REPORT_SIZE);
+            return;
+        }
+    }
+    if (x->touch_tail - x->touch_head == HV_XHCI_REPORTS) {
+        x->touch_head = x->touch_tail;
+        uint8_t released[HV_TOUCH_REPORT_SIZE];
+        memcpy(released, x->touch_delivered, sizeof released);
+        for (unsigned index = 0; index < HV_TOUCH_CONTACTS; index++)
+            released[1 + index * 6] &= ~1u;
+        memcpy(x->touch_reports[x->touch_tail++ % HV_XHCI_REPORTS], released, sizeof released);
+    }
+    memcpy(x->touch_reports[x->touch_tail++ % HV_XHCI_REPORTS], report, HV_TOUCH_REPORT_SIZE);
+}
+
+void hv_xhci_multitouch(HvXhci *x, const uint16_t *ids, const uint16_t *xs, const uint16_t *ys, unsigned count) {
+    if (!x || count > HV_TOUCH_CONTACTS || (count && (!ids || !xs || !ys))) return;
+    for (unsigned index = 0; index < count; index++) {
+        if (ids[index] > 255 || xs[index] > 32767 || ys[index] > 32767) return;
+        for (unsigned other = 0; other < index; other++)
+            if (ids[index] == ids[other]) return;
+    }
+    pthread_mutex_lock(&x->mu);
+    uint8_t released[HV_TOUCH_REPORT_SIZE];
+    memcpy(released, x->touch_state, sizeof released);
+    int has_release = 0;
+    for (unsigned index = 0; index < released[HV_TOUCH_REPORT_SIZE - 1]; index++) {
+        uint8_t *contact = released + 1 + index * 6;
+        unsigned match = 0;
+        while (match < count && ids[match] != contact[1]) match++;
+        if (match == count) {
+            contact[0] = 2;
+            has_release = 1;
+        }
+    }
+    if (has_release) touch_enqueue(x, released);
+    uint8_t report[HV_TOUCH_REPORT_SIZE] = {1};
+    for (unsigned index = 0; index < count; index++) {
+        uint8_t *contact = report + 1 + index * 6;
+        contact[0] = 3;
+        contact[1] = (uint8_t)ids[index];
+        contact[2] = (uint8_t)xs[index];
+        contact[3] = (uint8_t)(xs[index] >> 8);
+        contact[4] = (uint8_t)ys[index];
+        contact[5] = (uint8_t)(ys[index] >> 8);
+    }
+    report[HV_TOUCH_REPORT_SIZE - 1] = (uint8_t)count;
+    if (memcmp(x->touch_state, report, sizeof report)) touch_enqueue(x, report);
+    memcpy(x->touch_state, report, sizeof report);
+    x->touch_next_report_ns = count ? monotonic_ns() + 16000000 : 0;
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+}
+
 static const uint8_t linux_to_hid[256] = {
     0x00, 0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x2b,
     0x14, 0x1a, 0x08, 0x15, 0x17, 0x1c, 0x18, 0x0c, 0x12, 0x13, 0x2f, 0x30, 0x28, 0xe0, 0x04, 0x16,
@@ -975,8 +1468,103 @@ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down) {
 }
 
 void hv_xhci_poll(HvXhci *x) {
-    if (!x || (x->rhead == x->rtail && x->thead == x->ttail)) return;
-    run_ep_in(x);
+    if (!x) return;
+    run_cd(x);
+    run_host(x);
+    pthread_mutex_lock(&x->mu);
+    if (x->touch_state[HV_TOUCH_REPORT_SIZE - 1] &&
+        x->touch_head == x->touch_tail && monotonic_ns() >= x->touch_next_report_ns) {
+        touch_enqueue(x, x->touch_state);
+        x->touch_next_report_ns = monotonic_ns() + 16000000;
+    }
+    pthread_mutex_unlock(&x->mu);
+    if (x->rhead != x->rtail || x->thead != x->ttail || x->touch_head != x->touch_tail) run_ep_in(x);
+}
+
+static int valid_host_device(const HvUsbHostDevice *device) {
+    if (!device || !device->control || !device->bulk) return 0;
+    if (device->device_descriptor[0] != 18 || device->device_descriptor[1] != 1) return 0;
+    if (device->configuration_length < 9 ||
+        device->configuration_length > HV_USB_HOST_DESCRIPTOR_MAX) return 0;
+    const uint8_t *configuration = device->configuration_descriptor;
+    if (configuration[0] != 9 || configuration[1] != 2) return 0;
+    uint32_t total = configuration[2] | (uint32_t)configuration[3] << 8;
+    if (total < 9 || total > device->configuration_length) return 0;
+    if (!device->bulk_out_endpoint || device->bulk_out_endpoint & 0x80) return 0;
+    if (!device->bulk_in_endpoint || !(device->bulk_in_endpoint & 0x80)) return 0;
+    return 1;
+}
+
+int hv_xhci_attach_host_device(HvXhci *x, const HvUsbHostDevice *device) {
+    if (!x || !valid_host_device(device)) return -1;
+    hv_dev_lock(x->m);
+    pthread_mutex_lock(&x->mu);
+    if (x->host_connected || x->host_slot) {
+        pthread_mutex_unlock(&x->mu);
+        hv_dev_unlock(x->m);
+        return -1;
+    }
+    x->host_device = *device;
+    x->host_connected = 1;
+    x->host_in_head = x->host_in_tail = 0;
+    uint32_t speed = device->speed >= SPEED_FULL && device->speed <= 4 ? device->speed : SPEED_HIGH;
+    x->portsc[HV_XHCI_HOST_PORT - 1] =
+        PORT_PP | PORT_CCS | PORT_CSC | (speed << PORT_SPEED_SHIFT) | (7u << PORT_PLS_SHIFT);
+    pthread_mutex_unlock(&x->mu);
+    port_event(x, HV_XHCI_HOST_PORT - 1);
+    hv_dev_unlock(x->m);
+    hv_machine_wake(x->m);
+    return 0;
+}
+
+void hv_xhci_detach_host_device(HvXhci *x) {
+    if (!x) return;
+    hv_dev_lock(x->m);
+    pthread_mutex_lock(&x->mu);
+    if (x->host_slot >= 1 && x->host_slot <= HV_XHCI_SLOTS)
+        memset(&x->slots[x->host_slot], 0, sizeof x->slots[x->host_slot]);
+    x->host_slot = 0;
+    x->host_connected = 0;
+    x->host_in_head = x->host_in_tail = 0;
+    memset(&x->host_device, 0, sizeof x->host_device);
+    x->portsc[HV_XHCI_HOST_PORT - 1] = PORT_PP | PORT_CSC;
+    pthread_mutex_unlock(&x->mu);
+    port_event(x, HV_XHCI_HOST_PORT - 1);
+    hv_dev_unlock(x->m);
+    hv_machine_wake(x->m);
+}
+
+int hv_xhci_host_usb_data(HvXhci *x, const uint8_t *data, uint32_t length) {
+    if (!x || (!data && length)) return -1;
+    pthread_mutex_lock(&x->mu);
+    if (!x->host_connected ||
+        length > HV_USB_HOST_IN_MAX - (x->host_in_tail - x->host_in_head)) {
+        pthread_mutex_unlock(&x->mu);
+        return -1;
+    }
+    uint32_t first = HV_USB_HOST_IN_MAX - (x->host_in_tail % HV_USB_HOST_IN_MAX);
+    if (first > length) first = length;
+    if (length) {
+        memcpy(x->host_in + x->host_in_tail % HV_USB_HOST_IN_MAX, data, first);
+        if (first < length)
+            memcpy(x->host_in, data + first, length - first);
+        x->host_in_tail += length;
+    }
+    pthread_mutex_unlock(&x->mu);
+    if (length) hv_machine_wake(x->m);
+    return 0;
+}
+
+/* Checkpoints contain the virtual controller, never a live Android USB connection. */
+void hv_xhci_host_usb_reconcile(HvXhci *x) {
+    if (!x) return;
+    pthread_mutex_lock(&x->mu);
+    x->host_connected = 0;
+    x->host_slot = 0;
+    x->host_in_head = x->host_in_tail = 0;
+    memset(&x->host_device, 0, sizeof x->host_device);
+    x->portsc[HV_XHCI_HOST_PORT - 1] = PORT_PP;
+    pthread_mutex_unlock(&x->mu);
 }
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {

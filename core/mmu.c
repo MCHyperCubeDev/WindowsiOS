@@ -21,6 +21,10 @@ static int granule_bits(uint32_t tg, int ttbr1) {
    call nothing in libc: hv_tlb_refill runs them from translated code without
    saving the guest's SIMD registers, which libc's memory routines would use. */
 static HvRam *ram_of(HvMachine *m, uint64_t pa) {
+#ifdef __ANDROID__
+    HvRam *main = m->walk_ram;
+    if (main && pa - main->pa < main->size) return main;
+#endif
     for (int i = 0; i < m->nram; i++)
         if (pa - m->ram[i].pa < m->ram[i].size) return &m->ram[i];
     return NULL;
@@ -145,6 +149,7 @@ void hv_tlb_flush(HvCpu *cpu) {
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
     memset(cpu->tlb, 0x80, sizeof cpu->tlb);
+    for (int table = 0; table < 3; table++) cpu->read_window[table] = hv_tlb_ent(cpu, 0, table);
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
     hv_tlb_stash_drop(cpu, -1);
@@ -655,7 +660,7 @@ void hv_tlb_flush_va(HvCpu *cpu, uint64_t va) {
    this entry was there, it must not stay writable. */
 static void stash_drop(HvPerCpu *p, int asid);
 
-static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
+static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
     /* Say where, so that the page becoming code drops just this entry (or, if
        this CPU now maps it writable twice, makes the protector scan). */
     uint64_t *hint = &ram->whint[pg * HV_MAX_CPUS + cpu->index];
@@ -673,6 +678,10 @@ static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTl
         if (!have) now = place >= 0 ? (old & ~(0xffffull << (16 * place))) | mine << (16 * place) : HV_WHINT_MANY;
         if (now != old) __atomic_store_n(hint, now, __ATOMIC_RELAXED);
     }
+}
+
+static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
+    write_hint(cpu, ram, pg, code);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) e->write_tag = HV_TLB_INVALID;
 }
@@ -685,14 +694,24 @@ static int kva_shift = 30;
 static uint64_t kva_fills[KVA_GBS], kva_pages_n[KVA_GBS], kva_below, kva_above;
 static uint8_t *kva_seen; /* one bit per page */
 static int kva_on = -1;
-static void kva_note(uint64_t va) {
+/* Light refills keep SIMD live, so libc configuration must precede JIT execution. */
+void hv_mmu_configure(void) {
     if (kva_on < 0) {
         kva_on = getenv("HV_KVA_HIST") != NULL;
         if (getenv("HV_KVA_BASE")) KVA_BASE = strtoull(getenv("HV_KVA_BASE"), NULL, 16);
         if (getenv("HV_KVA_SHIFT")) kva_shift = atoi(getenv("HV_KVA_SHIFT"));
+        if (kva_on) {
+            if (kva_shift < HV_TLB_PAGE_BITS + 3 || kva_shift > 35) kva_on = 0;
+            else {
+                kva_seen = calloc((size_t)KVA_GBS << (kva_shift - HV_TLB_PAGE_BITS - 3), 1);
+                if (!kva_seen) kva_on = 0;
+            }
+        }
     }
+}
+
+static void kva_note(uint64_t va) {
     if (!kva_on) return;
-    if (!kva_seen) kva_seen = calloc((size_t)KVA_GBS << (kva_shift - HV_TLB_PAGE_BITS - 3), 1);
     if (va < KVA_BASE) { __atomic_add_fetch(&kva_below, 1, __ATOMIC_RELAXED); return; }
     uint64_t off = va - KVA_BASE, gb = off >> kva_shift;
     if (gb >= KVA_GBS) { __atomic_add_fetch(&kva_above, 1, __ATOMIC_RELAXED); return; }
@@ -709,35 +728,123 @@ void hv_kva_hist_dump(FILE *f) {
         if (kva_fills[g]) fprintf(f, "kva gb %d fills %llu pages %llu\n", g, (unsigned long long)kva_fills[g], (unsigned long long)kva_pages_n[g]);
 }
 
+#ifdef __ANDROID__
+/* Compact only a complete, full list, before publishing the pending mapping.
+   Invalid records, duplicates and slots now holding the other half are dead.
+   Once overflowed, the missing records require the original full scan. */
+static uint32_t compact_fills(HvCpu *cpu, uint16_t *list, uint32_t count, int kernel) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return count;
+    volatile uint64_t *seen = p->fill_seen;
+    for (unsigned i = 0; i < HV_TLB_SIZE * 4 / 64; i++) seen[i] = 0;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint16_t code = list[i];
+        HvTlbEntry *entry = &cpu->tlb[code];
+        if (entry->read_tag == HV_TLB_INVALID && entry->write_tag == HV_TLB_INVALID &&
+            entry->exec_tag == HV_TLB_INVALID) continue;
+        uint64_t tag = entry->read_tag != HV_TLB_INVALID ? entry->read_tag + HV_TLB_ADJ :
+            entry->write_tag != HV_TLB_INVALID ? entry->write_tag + HV_TLB_ADJ :
+            hv_exec_key(entry->exec_tag, entry->addend);
+        if ((int)((tag >> 55) & 1) != kernel) continue;
+        uint64_t bit = 1ull << (code & 63);
+        if (seen[code >> 6] & bit) continue;
+        seen[code >> 6] |= bit;
+        list[kept++] = code;
+    }
+    __atomic_fetch_add(&p->fill_compactions[kernel], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&p->fill_records_removed[kernel], count - kept, __ATOMIC_RELAXED);
+    return kept;
+}
+
+static int refill_window(HvCpu *cpu, uint64_t address, HvWindow *out) {
+    HvMachine *m = cpu->m;
+    HvPerCpu *p = cpu->pc_state;
+    uint64_t sequence = __atomic_load_n(&m->window_seq, __ATOMIC_ACQUIRE);
+    if (p && !(sequence & 1) && p->window_hint_seq == sequence &&
+        address - p->window_hint.pa < p->window_hint.size) {
+        *out = p->window_hint;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (sequence == __atomic_load_n(&m->window_seq, __ATOMIC_RELAXED)) {
+            __atomic_fetch_add(&p->window_hint_hits, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+    }
+    if (p) __atomic_fetch_add(&p->window_hint_scans, 1, __ATOMIC_RELAXED);
+    if (!hv_window_lookup(m, address, out)) return 0;
+    /* Do not attach a new epoch to a snapshot taken before a concurrent map. */
+    if (p && !(sequence & 1) &&
+        sequence == __atomic_load_n(&m->window_seq, __ATOMIC_ACQUIRE)) {
+        p->window_hint = *out;
+        p->window_hint_seq = sequence;
+    }
+    return 1;
+}
+#endif
+
 static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     if ((va >> 55) & 1) kva_note(va & ~(uint64_t)PAGE_MASK);
     if (w->block_size < (1ull << HV_TLB_PAGE_BITS)) return; /* smaller guest pages: slow path only */
-    HvRam *ram = ram_of(cpu->m, w->pa);
-    if (!ram) return;
     uint64_t page_pa = w->pa & ~PAGE_MASK;
-    if (page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return;
-    uint64_t pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
+    HvRam *ram = ram_of(cpu->m, w->pa);
+    HvWindow window;
+    uint8_t *host;
+    uint64_t pg = 0;
+    int writable;
+    if (ram) {
+        if (page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return;
+        pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
+        host = (uint8_t *)ram->host + (page_pa - ram->pa);
+        writable = w->w && !ram->readonly && !ram->code_pages[pg];
+    } else {
+        /* A host-mapped window (a virtio-gpu blob in the shared-memory BAR): same fast path
+           as RAM. It never holds translated code, so writes need no invalidation. */
+#ifdef __ANDROID__
+        if (!refill_window(cpu, page_pa, &window) ||
+            page_pa + PAGE_MASK + 1 - window.pa > window.size) return;
+#else
+        HvWindow *win = hv_window_of(cpu->m, page_pa);
+        if (!win || page_pa + PAGE_MASK + 1 - win->pa > win->size) return;
+        window = *win;
+#endif
+        host = (uint8_t *)window.host + (page_pa - window.pa);
+        writable = w->w;
+    }
     uint64_t page_va = va & ~PAGE_MASK;
     int table = hv_tlb_table(cpu, el);
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
-    if (!((page_va >> 55) & 1)) {
+    /* A live slot is already in this half's fill list. Rewalking it (for
+       example upgrading read to write) must not force a full-table scan. */
+    int live = e->read_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID;
+    uint64_t old_page = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ :
+        e->write_tag != HV_TLB_INVALID ? e->write_tag + HV_TLB_ADJ : hv_exec_key(e->exec_tag, e->addend);
+    int listed = live && !((old_page ^ page_va) & (1ull << 55));
+    if (!listed && !((page_va >> 55) & 1)) {
+#ifdef __ANDROID__
+        if (cpu->nuser_fills == HV_USER_FILLS)
+            cpu->nuser_fills = compact_fills(cpu, cpu->user_fills, cpu->nuser_fills, 0);
+#endif
         if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = (uint16_t)hv_tlb_code(slot, table);
         if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
-    } else {
+    } else if (!listed) {
+#ifdef __ANDROID__
+        if (cpu->nkernel_fills == HV_KERNEL_FILLS)
+            cpu->nkernel_fills = compact_fills(cpu, cpu->kernel_fills, cpu->nkernel_fills, 1);
+#endif
         if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, table);
         if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
     }
-    e->addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va);
+    e->addend = (int64_t)((uint64_t)(uintptr_t)host - page_va);
     e->read_tag = w->r ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
     /* Writes to ROM or to pages we translated from take the slow path. */
-    e->write_tag = w->w && !ram->readonly && !ram->code_pages[pg] ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
+    e->write_tag = writable ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
     /* A watched page takes the slow path for every write. */
     if (cpu->m->watch_va && (cpu->m->watch_va & ~PAGE_MASK & 0x00ffffffffffffffull) == (page_va & 0x00ffffffffffffffull))
         e->write_tag = HV_TLB_INVALID;
     if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) e->write_tag = HV_TLB_INVALID;
     e->exec_tag = w->x ? hv_exec_key(page_va, e->addend) : HV_TLB_INVALID;
-    if (e->write_tag != HV_TLB_INVALID) write_guard(cpu, ram, pg, hv_tlb_code(slot, table), e);
+    if (e->write_tag != HV_TLB_INVALID && ram) write_guard(cpu, ram, pg, hv_tlb_code(slot, table), e);
     if ((cpu->sctlr_el1 & 1) && w->block_size > (1ull << HV_TLB_PAGE_BITS) && cpu->pc_state) {
         if (w->block_size <= (1ull << 21)) {
             uint32_t h = hv_large_2m_bit(page_va);
@@ -854,36 +961,133 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
    access (a fault, device memory, a write to a code page, an unusual spot in
    the page). Called by hv_helper_thunk with the guest's SIMD registers live,
    so nothing here may use them (see read_desc). flags: bit 0 write, bits 2..1
-   the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3 bytes - 1. */
+   the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3 bytes - 1,
+   bit 11: this instruction has an exact cross-page retry (Android). */
+static int refill_failed(HvCpu *cpu, unsigned reason) {
+#ifdef __ANDROID__
+    if (cpu->pc_state)
+        __atomic_fetch_add(&cpu->pc_state->perf.refill_failed[reason], 1, __ATOMIC_RELAXED);
+#else
+    (void)cpu; (void)reason;
+#endif
+    return 1;
+}
+
+#ifdef __ANDROID__
+/* No guest access or exception is committed here. On any failure the original
+   emulator performs the transfer in guest order, including partial stores. */
+static int refill_cross(HvCpu *cpu, uint64_t va, unsigned bytes, int table, int write) {
+    uint64_t last = va + bytes - 1;
+    int el = table ? 1 : 0;
+    HvWalk w;
+    unsigned failure = HV_REFILL_TAG;
+    int success = 1;
+    if (cpu->pc_state)
+        __atomic_fetch_add(&cpu->pc_state->perf.cross_refill_attempts, 1, __ATOMIC_RELAXED);
+    walk_begin(cpu);
+    for (unsigned page = 0; page < 2; page++) {
+        uint64_t address = page ? last : va;
+        HvTlbEntry *entry = hv_tlb_ent(cpu, (address >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+        uint64_t tag = write ? entry->write_tag : entry->read_tag;
+        if (tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (address & ~PAGE_MASK)) continue;
+        if (cpu->pc_state)
+            __atomic_fetch_add(&cpu->pc_state->perf.cross_refill_walks, 1, __ATOMIC_RELAXED);
+        hv_mmu_walk(cpu, address, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
+        if (w.fsc) {
+            failure = HV_REFILL_FAULT;
+            success = 0;
+            break;
+        }
+        tlb_fill(cpu, address, el, &w);
+        tag = write ? entry->write_tag : entry->read_tag;
+        if (tag == HV_TLB_INVALID || tag + HV_TLB_ADJ != (address & ~PAGE_MASK)) {
+            success = 0;
+            break;
+        }
+    }
+    if (success && hv_knob[HV_K_CROSS_PAGE] < 2) {
+        HvTlbEntry *first = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+        HvTlbEntry *second = hv_tlb_ent(cpu, (last >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+        success = first->addend == second->addend;
+    }
+    walk_end(cpu);
+    if (!success) return refill_failed(cpu, failure);
+    if (cpu->m->stats_interval) cpu->m->stats.refills++;
+    if (cpu->pc_state) {
+        __atomic_fetch_add(&cpu->pc_state->perf.refill_successes, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&cpu->pc_state->perf.cross_refill_successes, 1, __ATOMIC_RELAXED);
+        /* Exact two-page checks have no coarse-tail mismatch. A later TLBI of
+           this same address must not inherit the previous refill's retry guard. */
+        cpu->pc_state->last_refill_key = 0;
+    }
+    return 0;
+}
+#endif
+
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
+#ifdef __ANDROID__
+    if (cpu->pc_state)
+        __atomic_fetch_add(&cpu->pc_state->perf.refill_attempts, 1, __ATOMIC_RELAXED);
+#endif
     int write = flags & 1, table = (flags >> 1) & 3;
     uint32_t bytes = ((flags >> 3) & 63) + 1;
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
-    if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
-    if ((flags & (1u << 10)) && (va & (bytes - 1))) return 1; /* unaligned ordered access: fault in helper */
-    /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
-       page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
-    if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    int tail_recheck = 0;
+#ifdef __ANDROID__
+    tail_recheck = hv_knob[HV_K_RECHECK] != 0;
+#endif
+    int cross = off + bytes > PAGE_MASK + 1;
+    if (cross) {
+#ifdef __ANDROID__
+        if (!(flags & HV_REFILL_CROSS_OK) || !hv_knob[HV_K_CROSS_PAGE] ||
+            bytes > 64 || (flags & (1u << 10))) return refill_failed(cpu, HV_REFILL_CROSS);
+#else
+        return refill_failed(cpu, HV_REFILL_CROSS);
+#endif
+    }
+    if ((flags & (1u << 10)) && (va & (bytes - 1))) return refill_failed(cpu, HV_REFILL_ALIGN);
+    /* The exact out-of-line recheck can retry a small access at the page tail.
+       Without it the coarse hot check would reject the filled slot again. */
+    if (!cross && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK &&
+        !tail_recheck) return refill_failed(cpu, HV_REFILL_TAIL);
     uint64_t rkey = (va ^ ((uint64_t)flags << 49)) | 1ull;
     if (cpu->pc_state) {
-        if (cpu->pc_state->last_refill_key == rkey) {
+        int repeated = cpu->pc_state->last_refill_key == rkey;
+#ifdef __ANDROID__
+        if (repeated) {
+            /* A TLBI or slot collision makes this a new miss, not a failed
+               retry of the mapping just filled by the previous invocation. */
+            HvTlbEntry *entry = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+            uint64_t tag = write ? entry->write_tag : entry->read_tag;
+            repeated = tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~PAGE_MASK);
+        }
+#endif
+        if (repeated) {
             cpu->pc_state->last_refill_key = 0;
             if (cpu->m->stats_interval) cpu->m->stats.slow_why[5]++;
-            return 1;
+            return refill_failed(cpu, HV_REFILL_RETRY);
         }
         cpu->pc_state->last_refill_key = rkey;
     }
+#ifdef __ANDROID__
+    if (cross) return refill_cross(cpu, va, bytes, table, write);
+#endif
     HvWalk w;
     walk_begin(cpu);
     hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
     if (!w.fsc) tlb_fill(cpu, va, el, &w);
     walk_end(cpu);
-    if (w.fsc) return 1;
+    if (w.fsc) return refill_failed(cpu, HV_REFILL_FAULT);
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = write ? e->write_tag : e->read_tag;
     if (cpu->m->stats_interval) cpu->m->stats.refills++;
-    return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
+    int success = tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK);
+#ifdef __ANDROID__
+    if (success && cpu->pc_state)
+        __atomic_fetch_add(&cpu->pc_state->perf.refill_successes, 1, __ATOMIC_RELAXED);
+#endif
+    return success ? 0 : refill_failed(cpu, HV_REFILL_TAG);
 }
 
 /* Put block b in this CPU's indirect-branch cache under its VA (b->va must be in
@@ -964,19 +1168,23 @@ int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
     return ok;
 }
 
-static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
+static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags, int saved);
 
 void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
-    return ijc_resolve(cpu, va, flags);
+    return ijc_resolve(cpu, va, flags, 0);
 }
 
-static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
+void *hv_ijc_resolve_saved(HvCpu *cpu, uint64_t va, uint32_t flags) {
+    return ijc_resolve(cpu, va, flags, 1);
+}
+
+static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags, int saved) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = flags & HV_BLOCK_EL1;
 #define FAIL(k) do { if (m->stats_interval) m->stats.light_fail[k]++; return 0; } while (0)
     if (!m->chain || va == m->stop_pc || va == m->stop_pc2 || (int)((va >> 55) & 1) != kernel || (va & 3)) FAIL(0);
-    if (pcs->ijc_keyed_count >= (1u << 17) || pcs->ucode_count + 1 >= (1u << HV_UCODE_BITS) / 2) FAIL(1);
+    if (!saved && (pcs->ijc_keyed_count >= (1u << 17) || pcs->ucode_count + 1 >= (1u << HV_UCODE_BITS) / 2)) FAIL(1);
     int table = !kernel ? 0 : (flags & HV_BLOCK_PAN) ? 2 : 1;
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     if (e->exec_tag != hv_exec_key(va & ~(uint64_t)PAGE_MASK, e->addend)) {
@@ -1101,12 +1309,13 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         hv_tlb_flush_user(cpu);
         return;
     }
+    uint64_t started = hv_host_counter();
     walk_begin(cpu);
     m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     HvTlbStash *s = NULL;
-    if (old && n > 0 && n <= HV_STASH_CAP) {
+    if (old && n > 0) {
         for (int i = 0; i < HV_STASHES && !s; i++)
             if (p->stash[i].ttbr0 == old) s = &p->stash[i];
         for (int i = 0; i < HV_STASHES && !s; i++)
@@ -1127,7 +1336,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             uint16_t code = cpu->user_fills[i];
             HvTlbEntry *e = &cpu->tlb[0] + code;
             if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
-            if (s) {
+            if (s && k < HV_STASH_CAP) {
                 s->slot[k] = code;
                 s->ent[k++] = *e;
             }
@@ -1135,8 +1344,15 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         }
     } else {
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
-            for (int t = 0; t < 3; t++)
-                if (user_entry(hv_tlb_ent(cpu, i, t))) memset(hv_tlb_ent(cpu, i, t), 0x80, sizeof(HvTlbEntry));
+            for (int t = 0; t < 3; t++) {
+                HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
+                if (!user_entry(e)) continue;
+                if (s && k < HV_STASH_CAP) {
+                    s->slot[k] = (uint16_t)hv_tlb_code(i, t);
+                    s->ent[k++] = *e;
+                }
+                memset(e, 0x80, sizeof *e);
+            }
     }
     if (s) {
         if (k) s->n = k;
@@ -1150,6 +1366,9 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             int fresh = __atomic_load_n(&r->gen, __ATOMIC_SEQ_CST) == r->saved_gen;
             __atomic_store_n(&r->ttbr0, 0, __ATOMIC_SEQ_CST); /* used up either way: the live TLB has them now */
             if (!fresh) break;
+#ifdef __ANDROID__
+            int guard_pending = 0;
+#endif
             for (uint32_t j = 0; j < r->n; j++) {
                 HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
                 *e = r->ent[j];
@@ -1158,13 +1377,39 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                     const uint8_t *host = (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend);
                     HvRam *ram = ram_of_host(m, host);
                     if (!ram) e->write_tag = HV_TLB_INVALID;
-                    else write_guard(cpu, ram, (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS, r->slot[j], e);
+                    else {
+#ifdef __ANDROID__
+                        write_hint(cpu, ram, (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS, r->slot[j]);
+                        guard_pending = 1;
+#else
+                        write_guard(cpu, ram, (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS, r->slot[j], e);
+#endif
+                    }
                 }
             }
+#ifdef __ANDROID__
+            if (guard_pending) {
+                /* Publish every restored mapping/hint before rechecking code.
+                   A racing protector sees them, or we see its code-page flag. */
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                for (uint32_t j = 0; j < r->n; j++) {
+                    HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
+                    if (e->write_tag == HV_TLB_INVALID) continue;
+                    const uint8_t *host = (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend);
+                    HvRam *ram = ram_of_host(m, host);
+                    if (!ram || __atomic_load_n(&ram->code_pages[(uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS], __ATOMIC_RELAXED))
+                        e->write_tag = HV_TLB_INVALID;
+                }
+            }
+#endif
             if (m->stats_interval) m->stats.stash_hits++;
             if (m->stats_interval) m->stats.stash_entries += r->n;
+            __atomic_fetch_add(&p->perf.stash_hits, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&p->perf.stash_entries, r->n, __ATOMIC_RELAXED);
             break;
         }
     }
     walk_end(cpu);
+    __atomic_fetch_add(&p->perf.user_switches, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&p->perf.user_switch_ticks, hv_host_counter() - started, __ATOMIC_RELAXED);
 }

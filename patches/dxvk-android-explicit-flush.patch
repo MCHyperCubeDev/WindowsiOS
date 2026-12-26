@@ -1,0 +1,18 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1216,10 +1216,13 @@
+           HANDLE                      hEvent) {
+     D3D10DeviceLock lock = LockContext();
+ 
++    // Neptune relies on explicit flushes to submit work before cross-context handoff.
++#ifndef __ANDROID__
+     // If we're in tiler mode and a render pass hasn't been resolved yet,
+     // ignore explicit flushes. This is a very dirty heuristic to work
+     // around some Unity Engine performance issues.
+     if (m_hasPendingUnresolvedPass && !m_parent->Is11on12Device())
+       return;
++#endif
+ 
+     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+       m_flushReason = "Explicit Flush";

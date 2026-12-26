@@ -1,0 +1,64 @@
+--- a/src/virtio/vulkan/vn_renderer_wddm.c
++++ b/src/virtio/vulkan/vn_renderer_wddm.c
+@@ -8,6 +8,7 @@
+ #include <string.h>
+ 
+ #include "drm-uapi/virtgpu_drm.h"
++#include "util/os_misc.h"
+ #include "util/os_time.h"
+ 
+ #include "vdrm.h"
+@@ -205,6 +206,12 @@
+ wddm_shmem_create(struct vn_renderer *renderer, size_t size)
+ {
+    struct wddm *gpu = (struct wddm *)renderer;
++   uint64_t page_size;
++
++   if (!size || !os_get_page_size(&page_size) || !page_size ||
++       page_size > SIZE_MAX || size > SIZE_MAX - (page_size - 1))
++      return NULL;
++   size = align64(size, page_size);
+ 
+    struct vn_renderer_shmem *cached =
+       vn_renderer_shmem_cache_get(&gpu->shmem_cache, size);
+@@ -429,6 +436,8 @@
+    info->pci.vendor_id = WDDM_PCI_VENDOR_ID;
+    info->pci.device_id = WDDM_PCI_DEVICE_ID;
+    info->pci.has_bus_info = false;
++   info->id.has_luid = vdrm_wddm_query_luid(gpu->vdev, info->id.luid);
++   info->id.node_mask = info->id.has_luid ? 1 : 0;
+ 
+    info->has_dma_buf_import = false;
+    info->has_external_sync = false;
+--- a/src/virtio/vdrm/vdrm.h
++++ b/src/virtio/vdrm/vdrm.h
+@@ -119,6 +119,7 @@
+ bool vdrm_wddm_query_venus_caps(struct vdrm_device *vdev,
+                                 void *caps,
+                                 size_t caps_size);
++bool vdrm_wddm_query_luid(struct vdrm_device *vdev, uint8_t luid[8]);
+ int vdrm_wddm_submit_raw(struct vdrm_device *vdev,
+                          const void *command,
+                          unsigned size,
+--- a/src/virtio/vdrm/vdrm_wddm.c
++++ b/src/virtio/vdrm/vdrm_wddm.c
+@@ -1954,6 +1954,19 @@
+ }
+ 
+ bool
++vdrm_wddm_query_luid(struct vdrm_device *vdev, uint8_t luid[8])
++{
++   struct vdrm_wddm *w = (struct vdrm_wddm *)vdev;
++
++   if (!w || !luid)
++      return false;
++
++   STATIC_ASSERT(sizeof(w->luid) == 8);
++   memcpy(luid, &w->luid, sizeof(w->luid));
++   return true;
++}
++
++bool
+ vdrm_wddm_query_venus_caps(struct vdrm_device *vdev,
+                            void *caps,
+                            size_t caps_size)

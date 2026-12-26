@@ -1,0 +1,55 @@
+diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
+index 6297e75..3e27d67 100644
+--- a/src/virtio/neptune/triton/tritonResource.c
++++ b/src/virtio/neptune/triton/tritonResource.c
+@@ -1019,17 +1019,9 @@ tritonSetHardwareProtectionState(D3D10DDI_HDEVICE hDev, BOOL flag)
+     TR_STUB("SetHardwareProtectionState (no D3D11 equivalent)");
+ }
+ 
+-/* WDDM 2.1: sync-token acquire/release for cross-process shared-resource
+- * handoff.  From the 2.1 interface up the runtime stops flushing around
+- * shared/redirection surfaces itself and delegates producer-side
+- * publication to pfnReleaseResource, so Release must flush the device's
+- * pending work: the surface contents have to be submitted (and
+- * host-ordered) before the consumer's acquire, or DWM composes whatever
+- * bytes the surface happens to hold.
+- *
+- * Acquire needs no wait of its own: submissions execute in order on the
+- * host ring, and dxgkrnl serializes the cross-process handoff on the KM
+- * sync token before scheduling the acquirer. */
++/* WDDM 2.1: dxgkrnl orders the guest sync token, but a remoted Flush
++ * does not wait for the host GPU. Complete the producer work before
++ * returning from ReleaseResource so the consumer can safely acquire. */
+ 
+ void APIENTRY
+ tritonAcquireResource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, HANDLE h)
+@@ -1045,6 +1037,28 @@ tritonReleaseResource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, HANDLE h)
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDev.pDrvPrivate);
+     (void)hRes;
+     (void)h;
+-    if (pD && pD->pCtx1)
++    if (!pD || !pD->pCtx1 || !pD->pDev1)
++        return;
++
++    const D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
++    ID3D11Query *completion = NULL;
++    HRESULT hr = ID3D11Device1_CreateQuery(pD->pDev1, &desc, &completion);
++    if (SUCCEEDED(hr)) {
++        ID3D11Asynchronous *async = (ID3D11Asynchronous *)completion;
++        ID3D11DeviceContext1_End(pD->pCtx1, async);
+         ID3D11DeviceContext1_Flush(pD->pCtx1);
++        const ULONGLONG deadline = GetTickCount64() + 5000;
++        do {
++            hr = ID3D11DeviceContext1_GetData(pD->pCtx1, async, NULL, 0,
++                                           D3D11_ASYNC_GETDATA_DONOTFLUSH);
++            if (hr != S_FALSE)
++                break;
++            Sleep(1);
++        } while (GetTickCount64() < deadline);
++        ID3D11Query_Release(completion);
++    }
++    if (hr != S_OK) {
++        TR_LOG("ReleaseResource: producer GPU completion failed hr=0x%08lx", hr);
++        tritonSetError(pD, DXGI_ERROR_DEVICE_REMOVED);
++    }
+ }

@@ -5,11 +5,13 @@
 
 #include "gicv3.h"
 
-/* PL031 real-time clock: seconds since 1970, from host time plus an offset. */
+#define HV_PL031_HOST_TIME_ID_REGISTER 0x20
+#define HV_PL031_HOST_TIMEZONE_REGISTER 0x24
+#define HV_PL031_HOST_TIME_ID 0x5749544dU
+
 typedef struct HvPl031 {
     HvGic *gic;
     int intid;
-    int64_t offset;   /* guest seconds minus host seconds */
     uint32_t mr, imsc, ris;
 } HvPl031;
 

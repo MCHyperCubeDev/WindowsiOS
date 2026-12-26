@@ -1,5 +1,11 @@
 # Build outputs & dependency staging
 build/
+.cache/
+android/.gradle/
+android/.cxx/
+android/app/build/
+android/app/.cxx/
+android/local.properties
 work/
 ios/deps/
 ios/*.xcodeproj
@@ -26,7 +32,9 @@ ios/DerivedData/
 *.wim
 *.swm
 *.iso
+!/android/app/src/main/assets/drivers/virtio_win.iso
 *.fd
+!/android/app/src/main/assets/firmware/QEMU_EFI.fd
 *.rom
 
 # Compiled Windows PE guest helpers & drivers
@@ -36,6 +44,8 @@ ios/DerivedData/
 *.pdb
 *.obj
 *.lib
+desktop/**/bin/
+desktop/**/obj/
 
 # Python & macOS metadata
 __pycache__/

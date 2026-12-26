@@ -36,6 +36,14 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc);
 void hv_raise_abort(HvCpu *cpu, int insn, uint64_t va, uint32_t fsc, int wnr, int s1ptw, uint64_t pc);
 void hv_eret(HvCpu *cpu);
 
+/* Resume a completed exception with all guest state saved. */
+void *hv_exception_resume(HvCpu *cpu);
+#ifdef __ANDROID__
+struct HvHelperInfo;
+/* No SIMD/libc on this path. Zero declines before changing architectural state. */
+int hv_exception_light(HvCpu *cpu, const struct HvHelperInfo *info);
+#endif
+
 /* SVC, HVC (PSCI), SMC, BRK, HLT at pc. Returns 1: the block always leaves. */
 int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc);
 

@@ -9,12 +9,32 @@
 // Host x6, x7 and x15 are free scratch: guest x6, x7 and x15 live in the HvCpu
 // (they are the least used guest registers), so the translator never spills
 // them and hv_exit does not save them.
+#include "../core/refill.h"
 //
 // hv_helper_entry is how a block calls C without leaving: the block stores
 // guest x0, x1 and x30, puts a HvHelperInfo pointer in x0 and does `blr` to it.
 // Everything else is saved here, hv_helper(cpu, info) runs on the host stack,
 // and either every guest register is reloaded and the block resumes (it then
 // reloads x0 itself), or the helper asked to leave and we go out through hv_exit.
+
+#if !defined(__APPLE__)
+#define _hv_enter hv_enter
+#define _hv_exit hv_exit
+#define _hv_helper_entry hv_helper_entry
+#define _hv_helper_thunk hv_helper_thunk
+#define _hv_chain_thunk hv_chain_thunk
+#define _hv_ijc_thunk hv_ijc_thunk
+#define _hv_xjump_thunk hv_xjump_thunk
+#define _hv_fp_enter hv_fp_enter
+#define _hv_fp_leave hv_fp_leave
+#define _hv_helper hv_helper
+#define _hv_tlb_refill hv_tlb_refill
+#define _hv_ijc_resolve hv_ijc_resolve
+#define _hv_exception_light hv_exception_light
+#define _hv_cross_copy_thunk hv_cross_copy_thunk
+    .hidden hv_enter, hv_exit, hv_helper_entry, hv_helper_thunk, hv_chain_thunk
+    .hidden hv_ijc_thunk, hv_xjump_thunk, hv_fp_enter, hv_fp_leave
+#endif
 
 #define CPU_NZCV 0x108
 #define CPU_V 0x140
@@ -33,6 +53,11 @@
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
 #define IJC_BITS 18
+#define CPU_CROSS_BUFFER 0x540
+#define CPU_CROSS_FIRST 0x560
+#define CPU_CROSS_SECOND 0x568
+#define CPU_CROSS_META 0x570
+#define CPU_CROSS_VECTOR_BUFFER 0x578
 
     .text
     .p2align 2
@@ -47,7 +72,7 @@
     .globl _hv_fp_leave
 
 // Not x6, x7, x15: guest x6, x7 and x15 live in the HvCpu, the host registers are scratch.
-.macro SAVE_X2_X29
+.macro SAVE_X2_X29 light=0
     stp x2, x3, [x28, #16]
     stp x4, x5, [x28, #32]
     stp x8, x9, [x28, #64]
@@ -55,12 +80,16 @@
     stp x12, x13, [x28, #96]
     str x14, [x28, #112]
     stp x16, x17, [x28, #128]
+.if \light
+    str x19, [x28, #152]          // x19 holds helper info across the light C call
+.else
     stp x19, x20, [x28, #152]
     stp x21, x22, [x28, #168]
     stp x23, x24, [x28, #184]
     stp x25, x26, [x28, #200]
     str x27, [x28, #216]
     str x29, [x28, #232]
+.endif
 .endm
 
 // Uses x0 as a temporary, so x0 must already be saved.
@@ -109,7 +138,7 @@
     msr nzcv, x0
 .endm
 
-.macro LOAD_X1_X30
+.macro LOAD_X1_X30 light=0
     ldr x1, [x28, #8]
     ldp x2, x3, [x28, #16]
     ldp x4, x5, [x28, #32]
@@ -118,12 +147,17 @@
     ldp x12, x13, [x28, #96]
     ldr x14, [x28, #112]
     ldp x16, x17, [x28, #128]
+.if \light
+    ldr x19, [x28, #152]
+    ldr x30, [x28, #240]
+.else
     ldp x19, x20, [x28, #152]
     ldp x21, x22, [x28, #168]
     ldp x23, x24, [x28, #184]
     ldp x25, x26, [x28, #200]
     ldr x27, [x28, #216]
     ldp x29, x30, [x28, #232]
+.endif
 .endm
 
 _hv_enter:
@@ -182,12 +216,42 @@ _hv_helper_entry:
     str x30, [x28, #CPU_HELPER_RET]
     str x30, [x28, #CPU_HELPER_FROM]
     mov x1, x0
+#ifdef __ANDROID__
+    SAVE_X2_X29 1
+#else
     SAVE_X2_X29
+#endif
     // The guest's SP into the HvCpu (C reads and changes it: exceptions, SPSel), the host's stack back.
     mov x2, sp
     str x2, [x28, #CPU_SP]
     ldr x2, [x28, #CPU_HOST_SP]
     mov sp, x2
+#ifdef __ANDROID__
+    // Only SVC/ERET can keep SIMD live. SUB/CBZ preserve guest NZCV.
+    ldr w15, [x1, #12]
+    and w15, w15, #15
+    sub w15, w15, #5              // HV_OP_EXCEPTION
+    cbz w15, Ltry_exception
+    sub w15, w15, #1              // HV_OP_ERET
+    cbnz w15, Lfull_helper
+Ltry_exception:
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x19, x1                  // guest x19 is saved; C preserves the info pointer
+    mov x0, x28
+    bl _hv_exception_light
+    cbnz w0, Llight_exception
+    mov x1, x19
+    ldr x15, [x28, #CPU_NZCV]
+    msr nzcv, x15                // a declined preflight changed no guest state
+Lfull_helper:
+    // C preserved these guest registers. Commit them before any full helper.
+    stp x20, x21, [x28, #160]
+    stp x22, x23, [x28, #176]
+    stp x24, x25, [x28, #192]
+    stp x26, x27, [x28, #208]
+    str x29, [x28, #232]
+#endif
     SAVE_FLAGS_FP
     mov x0, x28
     bl _hv_helper
@@ -209,6 +273,20 @@ _hv_helper_entry:
     ldr x0, [x28]
     isb                           // the next block may be one another CPU just wrote (see hv_enter)
     ret x15
+#ifdef __ANDROID__
+Llight_exception:
+    ldr x15, [x28, #CPU_NZCV]
+    msr nzcv, x15
+    // x20-x27 and x29 remain live under AAPCS64; the light C path never reads
+    // or changes their HvCpu slots. A refused preflight saves them above.
+    LOAD_X1_X30 1
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x15, [x28, #CPU_HELPER_RET]
+    ldr x0, [x28]
+    isb
+    ret x15
+#endif
 
 // Shared tails of translated code, so each call site is a few words (the
 // stub's data follows its blr; blocks reach these through HvCpu, not BL, since
@@ -219,10 +297,10 @@ _hv_helper_entry:
 // reloads guest x0). Everything that goes back to the block goes by RET, popping what
 // the BLR pushed on the CPU's own stack of return addresses.
 _hv_helper_thunk:
-    // A memory access whose op word names refill flags (bits 18..8): try the
+    // A memory access whose op word names refill flags: try the
     // light TLB refill (hv_tlb_refill) with x7 = the address before the helper.
     ldr w15, [x6, #12]
-    ubfx w15, w15, #8, #11
+    ubfx w15, w15, #8, #HV_REFILL_FLAGS_BITS
     cbz w15, 3f
     str x30, [x28, #CPU_REFILL_RET]
     str x6, [x28, #0x130]         // spill[3]: free in a slow path, its registers are back
@@ -260,9 +338,9 @@ _hv_helper_thunk:
     ldr x30, [x28, #CPU_REFILL_RET]
     ldr x6, [x28, #0x130]
     cbnz x7, 3f
-    // Filled: back to the start of the access, (op >> 19) words before where the helper would resume.
+    // Filled: back to the start of the access, before where the helper would resume.
     ldr w15, [x6, #12]
-    lsr w15, w15, #19
+    lsr w15, w15, #HV_REFILL_RETRY_SHIFT
     sub x6, x30, x15, lsl #2
     ldr x30, [x28, #240]
     ret x6
@@ -416,6 +494,119 @@ _hv_xjump_thunk:
     str xzr, [x28, #CPU_MISS_SITE]
     ldr x1, [x28, #CPU_EXIT]
     br x1
+
+#ifdef __ANDROID__
+    .globl _hv_cross_copy_thunk
+    .hidden _hv_cross_copy_thunk
+
+// Checked RAM spans only. x6 = RAM, x7 = private buffer, x15 = count.
+// Preserve naturally aligned elements, including aligned 16-byte pair halves.
+// Q31 is saved once; guest FP status, flags, SP and all other registers stay live.
+.macro CROSS_COPY_LOOP name, store
+Lcross_\name:
+    cbz x15, Lcross_next
+    ubfx x30, x6, #0, #4
+    cbnz x30, Lcross_\name\()_try8
+    lsr x30, x15, #4
+    cbnz x30, Lcross_\name\()_16
+Lcross_\name\()_try8:
+    ubfx x30, x6, #0, #3
+    cbnz x30, Lcross_\name\()_try4
+    lsr x30, x15, #3
+    cbnz x30, Lcross_\name\()_8
+Lcross_\name\()_try4:
+    ubfx x30, x6, #0, #2
+    cbnz x30, Lcross_\name\()_try2
+    lsr x30, x15, #2
+    cbnz x30, Lcross_\name\()_4
+Lcross_\name\()_try2:
+    tbnz x6, #0, Lcross_\name\()_1
+    lsr x30, x15, #1
+    cbnz x30, Lcross_\name\()_2
+Lcross_\name\()_1:
+.if \store
+    ldrb w30, [x7], #1
+    strb w30, [x6], #1
+.else
+    ldrb w30, [x6], #1
+    strb w30, [x7], #1
+.endif
+    sub x15, x15, #1
+    b Lcross_\name
+Lcross_\name\()_2:
+.if \store
+    ldrh w30, [x7], #2
+    strh w30, [x6], #2
+.else
+    ldrh w30, [x6], #2
+    strh w30, [x7], #2
+.endif
+    sub x15, x15, #2
+    b Lcross_\name
+Lcross_\name\()_4:
+.if \store
+    ldr w30, [x7], #4
+    str w30, [x6], #4
+.else
+    ldr w30, [x6], #4
+    str w30, [x7], #4
+.endif
+    sub x15, x15, #4
+    b Lcross_\name
+Lcross_\name\()_8:
+.if \store
+    ldr x30, [x7], #8
+    str x30, [x6], #8
+.else
+    ldr x30, [x6], #8
+    str x30, [x7], #8
+.endif
+    sub x15, x15, #8
+    b Lcross_\name
+Lcross_\name\()_16:
+.if \store
+    ldr q31, [x7], #16
+    str q31, [x6], #16
+.else
+    ldr q31, [x6], #16
+    str q31, [x7], #16
+.endif
+    sub x15, x15, #16
+    b Lcross_\name
+.endm
+
+_hv_cross_copy_thunk:
+    str x30, [x28, #CPU_REFILL_RET]
+    str q31, [x28, #CPU_V + 31 * 16]
+    ldr x6, [x28, #CPU_CROSS_FIRST]
+    add x7, x28, #CPU_CROSS_BUFFER
+    ldr x30, [x28, #CPU_CROSS_META]
+    tbz x30, #18, Lcross_buffer_ready
+    ldr x7, [x28, #CPU_CROSS_VECTOR_BUFFER]
+Lcross_buffer_ready:
+    ubfx x15, x30, #0, #8
+    tbnz x30, #16, Lcross_write
+    b Lcross_read
+    CROSS_COPY_LOOP read, 0
+    CROSS_COPY_LOOP write, 1
+Lcross_next:
+    ldr x30, [x28, #CPU_CROSS_META]
+    tbnz x30, #17, Lcross_done
+    orr x30, x30, #0x20000
+    str x30, [x28, #CPU_CROSS_META]
+    ubfx x15, x30, #8, #8
+    ubfx x30, x30, #0, #8
+    sub x15, x15, x30
+    ldr x6, [x28, #CPU_CROSS_SECOND]
+    ldr x30, [x28, #CPU_CROSS_META]
+    tbnz x30, #16, Lcross_write
+    b Lcross_read
+Lcross_done:
+    ldr q31, [x28, #CPU_V + 31 * 16]
+    ldr x6, [x28, #CPU_REFILL_RET]
+    ldr x30, [x28, #240]
+    ret x6
+#endif
 
 // hv_fp_enter(cpu): the guest's FPCR and FPSR into the host registers.
 _hv_fp_enter:

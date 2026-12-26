@@ -1,0 +1,52 @@
+diff --git a/adapter.c b/adapter.c
+--- a/adapter.c
++++ b/adapter.c
+@@ -108,6 +108,22 @@ static HRESULT APIENTRY virtio_wddm_close_adapter(D3D10DDI_HADAPTER hAdapter) {
+     return S_OK;
+ }
+ 
++static HRESULT APIENTRY virtio_wddm_get_caps(
++    D3D10DDI_HADAPTER adapter, const D3D10_2DDIARG_GETCAPS *args) {
++    HRESULT result = tritonGetCaps(adapter, args);
++    if (FAILED(result) || args->Type != D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT ||
++        !args->pData || args->DataSize < sizeof(D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA))
++        return result;
++    char setting[2] = {0};
++    if (GetEnvironmentVariableA("VIRTIO_WDDM_FORCE_FULL_PRECISION", setting, sizeof(setting)) == 1 &&
++        setting[0] == '1') {
++        D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA *caps = args->pData;
++        caps->PixelShaderMinPrecision = 0;
++        caps->AllOtherStagesMinPrecision = 0;
++    }
++    return result;
++}
++
+ __attribute__((visibility("default"))) HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER* pArgs) {
+     TRACE();
+     INFO("%s: enter interface=0x%x version=0x%x", __FUNCTION__,
+@@ -135,7 +151,7 @@
+     pArgs->pAdapterFuncs_2->pfnGetSupportedVersions  = tritonGetSupportedVersions;
+     // TODO: we could create a temporary DXVK device from LUID and query caps from it.
+     // NOTE: this device MUST NOT be used for anything else.
+-    pArgs->pAdapterFuncs_2->pfnGetCaps               = tritonGetCaps;
++    pArgs->pAdapterFuncs_2->pfnGetCaps               = virtio_wddm_get_caps;
+ 
+     INFO("%s: adapter callbacks installed calc=%p create=%p", __FUNCTION__,
+          (void *)pArgs->pAdapterFuncs_2->pfnCalcPrivateDeviceSize,
+diff --git a/thirdparty/dxvk/src/dxvk/dxvk_device.cpp b/thirdparty/dxvk/src/dxvk/dxvk_device.cpp
+--- a/thirdparty/dxvk/src/dxvk/dxvk_device.cpp
++++ b/thirdparty/dxvk/src/dxvk/dxvk_device.cpp
+@@ -769,8 +769,12 @@
+     m_shaderOptions.minStorageBufferAlignment =
+       m_properties.core.properties.limits.minStorageBufferOffsetAlignment;
+ 
+-    if (m_features.vk12.shaderFloat16)
++    const bool forceFullPrecision =
++      env::getEnvVar("VIRTIO_WDDM_FORCE_FULL_PRECISION") == "1";
++    if (m_features.vk12.shaderFloat16 && !forceFullPrecision)
+       m_shaderOptions.flags.set(DxvkShaderCompileFlag::Supports16BitArithmetic);
++    if (forceFullPrecision)
++      Logger::info("DroidVM: minimum-precision shader arithmetic promoted to 32 bits");
+ 
+     if (m_features.vk11.storagePushConstant16 && m_features.vk12.storagePushConstant8)
+       m_shaderOptions.flags.set(DxvkShaderCompileFlag::SupportsSubDwordPushData);
